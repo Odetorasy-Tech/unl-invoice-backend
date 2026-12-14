@@ -132,6 +132,31 @@ python -m pytest tests                 # calculations, amount in words, template
 python scripts/sample_pdfs.py          # renders sample PDFs to /tmp/pdfout
 ```
 
+## Email providers
+
+Settings -> Email -> Sending provider: pick the main provider and a backup
+(tried once if the main one fails); "Send test" checks each one. Every
+email log records which provider delivered it.
+
+- Turbify: `EMAIL_HOST_USER` + `EMAIL_HOST_PASSWORD` (below).
+- Microsoft 365, SMTP password: `MS_SMTP_USER` + `MS_SMTP_PASSWORD`. The M365
+  admin must allow "Authenticated SMTP" on that mailbox. Microsoft turns this
+  off by default from end of December 2026 and will remove it in 2027.
+- Microsoft 365, Graph (OAuth): app registration with Microsoft Graph
+  application permission `Mail.Send` and admin consent. `MS_TENANT_ID`,
+  `MS_CLIENT_ID`, `MS_CLIENT_SECRET`, `MS_SENDER`. Large attachments go
+  through upload sessions.
+
+- My Outlook ("Connect my Outlook" in Settings -> Email): one person signs in
+  once; the app sends only as them (delegated `Mail.Send`). Needs an app
+  registration with redirect URI `https://<frontend>/api/email/microsoft/callback`
+  and a client secret: `MS_TENANT_ID`, `MS_CLIENT_ID`, `MS_CLIENT_SECRET`.
+  The refresh token is stored encrypted (key from `AUTH_SECRET`; changing
+  `AUTH_SECRET` means connecting again).
+
+On AWS: `MS_TENANT_ID=... MS_CLIENT_ID=... MS_SENDER=... UPDATE_MS_CLIENT_SECRET=1 bash scripts/setup_ecs.sh`
+(plus the usual `FRONTEND_URL` etc.), or `MS_SMTP_USER=... UPDATE_MS_SMTP_PASSWORD=1`.
+
 ## Turbify email
 
 Create an app password at mail.turbify.com (Account info → Manage App

@@ -104,6 +104,10 @@ urlpatterns = [
     path("email/templates/<int:template_id>", email.template_item),
     path("email/placeholders", email.placeholders),
     path("email/logs", email.logs),
+    path("email/test", email.test_email),
+    path("email/microsoft", email.microsoft),
+    path("email/microsoft/connect", email.microsoft_connect),
+    path("email/microsoft/callback", email.microsoft_callback),
     # ---- reports & automations
     path("reports/cash-forecast", reports.cash_forecast),
     path("reports/wccs-to-invoice", reports.wccs_to_invoice),

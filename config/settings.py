@@ -157,6 +157,28 @@ EMAIL_TIMEOUT = 30
 EMAIL_FROM = env("EMAIL_FROM", EMAIL_HOST_USER)  # e.g. "Uniterm Accounts <accounts@uniterm.com>"
 SES_REGION = env("SES_REGION", AWS_REGION)
 
+# ---- Microsoft 365 (optional second provider; choose in Settings -> Email)
+# a) SMTP with mailbox password (works until Microsoft removes it; the M365
+#    admin must allow "Authenticated SMTP" for this mailbox):
+MS_SMTP_HOST = env("MS_SMTP_HOST", "smtp.office365.com")
+MS_SMTP_PORT = int(env("MS_SMTP_PORT", "587"))
+MS_SMTP_USER = env("MS_SMTP_USER", "")
+MS_SMTP_PASSWORD = env("MS_SMTP_PASSWORD", "")
+# b) Microsoft Graph with an app registration (OAuth, the long-term way):
+MS_TENANT_ID = env("MS_TENANT_ID", "")
+MS_CLIENT_ID = env("MS_CLIENT_ID", "")
+MS_CLIENT_SECRET = env("MS_CLIENT_SECRET", "")
+MS_SENDER = env("MS_SENDER", "")  # mailbox that sends, e.g. accounts@uniterm.com
+# From header for both Microsoft options, e.g. "Uniterm Accounts <accounts@uniterm.com>"
+MS_FROM = env("MS_FROM", MS_SENDER or MS_SMTP_USER)
+# c) "Connect my Outlook": one person signs in; the app sends only as them.
+#    Uses MS_TENANT_ID / MS_CLIENT_ID / MS_CLIENT_SECRET from the app registration.
+#    Must match the Redirect URI in the app registration exactly.
+MS_REDIRECT_URI = env(
+    "MS_REDIRECT_URI",
+    (env_list("FRONTEND_URL") or [""])[0].rstrip("/") + "/api/email/microsoft/callback",
+)
+
 LOGGING = {
     "version": 1,
     "disable_existing_loggers": False,

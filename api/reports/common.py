@@ -64,7 +64,7 @@ def send_email(*, document_type, to, cc=(), subject, body, attachments, client_i
         created_at=timezone.now(),
     )
     try:
-        mailer.send(msg, to + cc)
+        row.provider = mailer.send(msg, to + cc)
     except Exception as exc:  # noqa: BLE001
         log.exception("Scheduled email failed")
         row.status, row.error = "FAILED", str(exc)[:2000]

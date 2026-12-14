@@ -22,6 +22,11 @@ Parameters:
   CertificateArn: { Type: String, Default: "", Description: ACM certificate in this region for HTTPS (empty = HTTP only) }
   EmailHostUser: { Type: String, Default: "" }
   EmailFrom: { Type: String, Default: "" }
+  MsSender: { Type: String, Default: "", Description: "Microsoft 365 mailbox that sends (Graph option)" }
+  MsSmtpUser: { Type: String, Default: "", Description: "Microsoft 365 mailbox login (SMTP option)" }
+  MsFrom: { Type: String, Default: "", Description: "From for Microsoft, e.g. Uniterm Accounts <accounts@x.com>" }
+  MsTenantId: { Type: String, Default: "" }
+  MsClientId: { Type: String, Default: "" }
   DesiredCount: { Type: Number, Default: 1, MinValue: 0, MaxValue: 4 }
   Cpu: { Type: String, Default: "512", AllowedValues: ["256", "512", "1024", "2048"] }
   Memory: { Type: String, Default: "1024", AllowedValues: ["512", "1024", "2048", "3072", "4096"] }
@@ -211,6 +216,11 @@ Resources:
             - { Name: EMAIL_BACKEND, Value: smtp }
             - { Name: EMAIL_HOST_USER, Value: !Ref EmailHostUser }
             - { Name: EMAIL_FROM, Value: !Ref EmailFrom }
+            - { Name: MS_SENDER, Value: !Ref MsSender }
+            - { Name: MS_SMTP_USER, Value: !Ref MsSmtpUser }
+            - { Name: MS_FROM, Value: !Ref MsFrom }
+            - { Name: MS_TENANT_ID, Value: !Ref MsTenantId }
+            - { Name: MS_CLIENT_ID, Value: !Ref MsClientId }
             - { Name: TZ, Value: Africa/Lagos }
           Secrets:
             - { Name: DB_USER, ValueFrom: !Sub "${AppDbSecretArn}:username::" }
@@ -221,6 +231,8 @@ Resources:
             - { Name: DJANGO_SECRET_KEY, ValueFrom: !Sub "${AppConfigSecretArn}:DJANGO_SECRET_KEY::" }
             - { Name: AUTH_SECRET, ValueFrom: !Sub "${AppConfigSecretArn}:AUTH_SECRET::" }
             - { Name: EMAIL_HOST_PASSWORD, ValueFrom: !Sub "${AppConfigSecretArn}:EMAIL_HOST_PASSWORD::" }
+            - { Name: MS_SMTP_PASSWORD, ValueFrom: !Sub "${AppConfigSecretArn}:MS_SMTP_PASSWORD::" }
+            - { Name: MS_CLIENT_SECRET, ValueFrom: !Sub "${AppConfigSecretArn}:MS_CLIENT_SECRET::" }
           LogConfiguration:
             LogDriver: awslogs
             Options:

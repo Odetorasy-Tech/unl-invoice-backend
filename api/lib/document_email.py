@@ -365,7 +365,7 @@ def send(bundle: Bundle, user, *, mode, to, cc, user_ids, subject, body, mark_as
         created_at=timezone.now(),
     )
     try:
-        mailer.send(msg, to + cc)
+        log_row.provider = mailer.send(msg, to + cc)
     except Exception as exc:  # noqa: BLE001
         log.exception("Email send failed")
         log_row.status, log_row.error = "FAILED", str(exc)[:2000]

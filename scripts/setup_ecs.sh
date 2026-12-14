@@ -29,6 +29,12 @@ API_DOMAIN="${API_DOMAIN:-}"
 EMAIL_HOST_USER="${EMAIL_HOST_USER:-}"
 EMAIL_FROM="${EMAIL_FROM:-$EMAIL_HOST_USER}"
 CERTIFICATE_ARN="${CERTIFICATE_ARN:-}"
+# Microsoft 365 (optional). SMTP option: MS_SMTP_USER. Graph option: MS_TENANT_ID, MS_CLIENT_ID, MS_SENDER.
+MS_SMTP_USER="${MS_SMTP_USER:-}"
+MS_SENDER="${MS_SENDER:-}"
+MS_TENANT_ID="${MS_TENANT_ID:-}"
+MS_CLIENT_ID="${MS_CLIENT_ID:-}"
+MS_FROM="${MS_FROM:-}"
 
 out() {
   aws cloudformation describe-stacks --region "$REGION" --stack-name "$1" \
@@ -76,6 +82,32 @@ print(json.dumps({
   unset EMAIL_PASS CONFIG_JSON
   echo "Created."
 fi
+# Make sure every key the tasks read exists (empty is fine), and ask for
+# Microsoft passwords when asked to: UPDATE_MS_SMTP_PASSWORD=1 / UPDATE_MS_CLIENT_SECRET=1
+CURRENT="$(aws secretsmanager get-secret-value --region "$REGION" --secret-id "$CONFIG_SECRET" --query SecretString --output text)"
+MS_SMTP_PASS=""; MS_SECRET=""
+if [ "${UPDATE_MS_SMTP_PASSWORD:-0}" = "1" ]; then
+  read -r -s -p "Microsoft 365 password for ${MS_SMTP_USER:-the mailbox}: " MS_SMTP_PASS; echo
+fi
+if [ "${UPDATE_MS_CLIENT_SECRET:-0}" = "1" ]; then
+  read -r -s -p "Microsoft app client secret (the Value, not the ID): " MS_SECRET; echo
+fi
+NEW="$(MS_SMTP_PASS="$MS_SMTP_PASS" MS_SECRET="$MS_SECRET" python3 -c '
+import json, os, sys
+d = json.loads(sys.argv[1])
+changed = False
+for key, env in (("MS_SMTP_PASSWORD", "MS_SMTP_PASS"), ("MS_CLIENT_SECRET", "MS_SECRET")):
+    if os.environ.get(env):
+        d[key] = os.environ[env]; changed = True
+    elif key not in d:
+        d[key] = ""; changed = True
+print(json.dumps(d) if changed else "")' "$CURRENT")"
+if [ -n "$NEW" ]; then
+  aws secretsmanager put-secret-value --region "$REGION" --secret-id "$CONFIG_SECRET" --secret-string "$NEW" >/dev/null
+  echo "App secrets updated."
+fi
+unset CURRENT NEW MS_SMTP_PASS MS_SECRET
+
 CONFIG_SECRET_ARN="$(aws secretsmanager describe-secret --region "$REGION" --secret-id "$CONFIG_SECRET" --query ARN --output text)"
 
 if [ -z "$CERTIFICATE_ARN" ] && [ "${REQUEST_CERT:-0}" = "1" ]; then
@@ -103,6 +135,14 @@ fi
 PUBLIC_API_BASE_URL=""
 [ -n "$API_DOMAIN" ] && PUBLIC_API_BASE_URL="https://$API_DOMAIN"
 
+# Microsoft values: only sent when given, so a re-run without them keeps the old ones.
+MS_PARAMS=()
+[ -n "$MS_SMTP_USER" ] && MS_PARAMS+=("MsSmtpUser=$MS_SMTP_USER")
+[ -n "$MS_SENDER" ] && MS_PARAMS+=("MsSender=$MS_SENDER")
+[ -n "$MS_TENANT_ID" ] && MS_PARAMS+=("MsTenantId=$MS_TENANT_ID")
+[ -n "$MS_CLIENT_ID" ] && MS_PARAMS+=("MsClientId=$MS_CLIENT_ID")
+[ -n "$MS_FROM" ] && MS_PARAMS+=("MsFrom=$MS_FROM")
+
 echo "== Deploying stack $ECS_STACK (5-10 minutes)"
 aws cloudformation deploy \
   --region "$REGION" \
@@ -126,6 +166,7 @@ aws cloudformation deploy \
     CertificateArn="$CERTIFICATE_ARN" \
     EmailHostUser="$EMAIL_HOST_USER" \
     EmailFrom="$EMAIL_FROM" \
+    "${MS_PARAMS[@]}" \
     DesiredCount="$DESIRED"
 
 echo

@@ -544,10 +544,32 @@ class EmailSettings(models.Model):
     id = models.AutoField(primary_key=True)
     general_cc = models.JSONField(default=list)
     reply_to = models.TextField(null=True, blank=True)
+    # Added by migration 0003. Blank = EMAIL_BACKEND env default. See api/lib/mailer.py.
+    provider = models.CharField(max_length=20, blank=True, default="")
+    fallback_provider = models.CharField(max_length=20, blank=True, default="")
     updated_at = models.DateTimeField(null=True, blank=True)
 
     class Meta:
         db_table = "email_settings"
+
+
+class MicrosoftConnection(models.Model):
+    """
+    Single row, id=1: the Microsoft account connected with "Connect my Outlook".
+    The refresh token is encrypted with a key derived from AUTH_SECRET.
+    """
+
+    id = models.AutoField(primary_key=True)
+    email = models.CharField(max_length=320)
+    display_name = models.CharField(max_length=200, blank=True, default="")
+    refresh_token_enc = models.TextField()
+    connected_by_user_id = models.CharField(max_length=64, null=True, blank=True)
+    connected_at = models.DateTimeField(default=timezone.now)
+    last_used_at = models.DateTimeField(null=True, blank=True)
+    last_error = models.TextField(null=True, blank=True)
+
+    class Meta:
+        db_table = "microsoft_connections"
 
 
 class ClientEmailSettings(models.Model):
@@ -613,6 +635,7 @@ class EmailLog(models.Model):
     body = models.TextField()
     attachments = models.JSONField(default=list)
     status = models.CharField(max_length=10)  # SENT | FAILED
+    provider = models.CharField(max_length=20, blank=True, default="")  # which provider delivered it
     error = models.TextField(null=True, blank=True)
     created_at = models.DateTimeField(default=timezone.now, db_index=True)
 

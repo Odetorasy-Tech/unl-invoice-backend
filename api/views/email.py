@@ -3,10 +3,13 @@ from django.db import IntegrityError
 from django.db.models import Q
 from django.utils import timezone
 from rest_framework import serializers
-from rest_framework.decorators import api_view
+from django.conf import settings
+from rest_framework.decorators import api_view, permission_classes
+from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 
 from api.lib import document_email as de
+from api.lib import mailer
 from api.lib.errors import ApiError
 from api.lib.rows import row
 from api.lib.templating import PLACEHOLDERS, unknown_placeholders
@@ -24,6 +27,23 @@ def _emails():
 class GeneralSettingsBody(serializers.Serializer):
     generalCc = _emails()
     replyTo = serializers.CharField(required=False, allow_null=True, allow_blank=True)
+    provider = serializers.ChoiceField(choices=[""] + list(mailer.PROVIDERS), required=False)
+    fallbackProvider = serializers.ChoiceField(choices=[""] + list(mailer.PROVIDERS), required=False)
+
+
+def _settings_json(obj):
+    return {
+        "generalCc": obj.general_cc or [],
+        "replyTo": obj.reply_to,
+        "provider": obj.provider or "",
+        "fallbackProvider": obj.fallback_provider or "",
+        "defaultProvider": mailer.default_provider(),
+        "providers": [
+            {"value": k, "label": v, "configured": mailer.configured(k)}
+            for k, v in mailer.PROVIDERS.items()
+            if k != "console" or mailer.default_provider() == "console"
+        ],
+    }
 
 
 @api_view(["GET", "PUT"])
@@ -36,9 +56,37 @@ def email_settings(request):
         if "replyTo" in body:
             reply = (body["replyTo"] or "").strip()
             obj.reply_to = de.clean_emails([reply])[0] if reply else None
+        for src, dst in (("provider", "provider"), ("fallbackProvider", "fallback_provider")):
+            if src in body:
+                if body[src] and not mailer.configured(body[src]):
+                    raise ApiError(f"{mailer.PROVIDERS[body[src]]} is not set up on the server yet", 400)
+                setattr(obj, dst, body[src])
         obj.updated_at = timezone.now()
         obj.save()
-    return Response({"generalCc": obj.general_cc or [], "replyTo": obj.reply_to})
+    return Response(_settings_json(obj))
+
+
+class TestEmailBody(serializers.Serializer):
+    to = serializers.EmailField()
+    provider = serializers.ChoiceField(choices=list(mailer.PROVIDERS), required=False)
+
+
+@api_view(["POST"])
+def test_email(request):
+    """Sends a short test email through one provider (or the normal main/fallback order)."""
+    body = parse(TestEmailBody, request.data)
+    msg = mailer.build_message(
+        to=[body["to"]],
+        cc=[],
+        subject="Uniterm test email",
+        body="This is a test email from the Uniterm invoicing app. If you can read this, sending works.",
+        attachments=[],
+    )
+    try:
+        used = mailer.send(msg, [body["to"]], provider=body.get("provider"))
+    except Exception as exc:  # noqa: BLE001
+        raise ApiError(f"Not sent: {exc}", 502)
+    return Response({"status": "SENT", "provider": used, "providerLabel": mailer.PROVIDERS.get(used, used)})
 
 
 class ClientEmailBody(serializers.Serializer):
@@ -202,3 +250,84 @@ def logs(request):
     if doc_id:
         qs = qs.filter(document_ids__contains=[doc_id])
     return Response([de.serialize_log(l) for l in qs[:100]])
+
+
+# ---------------------------------------------------------------- "Connect my Outlook"
+
+
+def _ms_status():
+    from api.lib import ms_oauth
+
+    conn = ms_oauth.connection()
+    return {
+        "appConfigured": ms_oauth.app_configured(),
+        "redirectUri": settings.MS_REDIRECT_URI,
+        "connected": conn is not None,
+        "email": conn.email if conn else None,
+        "displayName": conn.display_name if conn else None,
+        "connectedAt": conn.connected_at.isoformat() if conn else None,
+        "lastUsedAt": conn.last_used_at.isoformat() if conn and conn.last_used_at else None,
+        "lastError": conn.last_error if conn else None,
+    }
+
+
+@api_view(["GET", "DELETE"])
+def microsoft(request):
+    from api.lib import ms_oauth
+
+    if request.method == "DELETE":
+        ms_oauth.disconnect()
+        row = EmailSettings.objects.filter(id=1).first()
+        if row:  # don't leave a provider selected that can no longer send
+            changed = False
+            if row.provider == "microsoft_oauth":
+                row.provider, changed = "", True
+            if row.fallback_provider == "microsoft_oauth":
+                row.fallback_provider, changed = "", True
+            if changed:
+                row.save()
+    return Response(_ms_status())
+
+
+@api_view(["POST"])
+def microsoft_connect(request):
+    """Returns the Microsoft sign-in link. The browser goes there, then comes back to the callback."""
+    from api.lib import ms_oauth
+
+    if not ms_oauth.app_configured():
+        raise ApiError("Outlook connection is not set up on the server yet (MS_TENANT_ID / MS_CLIENT_ID / MS_CLIENT_SECRET)", 400)
+    return Response({"url": ms_oauth.connect_url(request.user.id, request.user.email)})
+
+
+def _back_to_app(result: str, message: str = ""):
+    from urllib.parse import urlencode
+
+    from django.http import HttpResponseRedirect
+
+    base = (settings.CORS_ALLOWED_ORIGINS or [""])[0].rstrip("/")
+    query = urlencode({"microsoft": result, **({"message": message[:300]} if message else {})})
+    return HttpResponseRedirect(f"{base}/settings/email?{query}")
+
+
+@api_view(["GET"])
+@permission_classes([AllowAny])
+def microsoft_callback(request):
+    """Microsoft sends the browser here after sign-in. Protected by the signed state."""
+    from api.lib import ms_oauth
+    from api.models import AppUser
+
+    p = request.query_params
+    if p.get("error"):
+        text = p.get("error_description") or p.get("error")
+        if "AADSTS90094" in text or "AADSTS65001" in text or "admin" in text.lower():
+            text = "Your company needs an admin to approve this app. " + text
+        return _back_to_app("error", text)
+    user_id = ms_oauth.read_state(p.get("state", ""))
+    user = AppUser.objects.filter(id=user_id).first() if user_id else None
+    if not user or user.role != "ADMIN":
+        return _back_to_app("error", "Sign-in link expired or not allowed. Try Connect again.")
+    try:
+        conn = ms_oauth.exchange_code(p.get("code", ""), user.id)
+    except Exception as exc:  # noqa: BLE001
+        return _back_to_app("error", str(exc))
+    return _back_to_app("connected", conn.email)
