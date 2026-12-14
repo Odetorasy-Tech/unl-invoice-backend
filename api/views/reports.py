@@ -1,0 +1,195 @@
+"""NEW: reports (cash forecast, WCCs to invoice, weekly report), reminders, automations."""
+from datetime import date
+
+from django.http import HttpResponse
+from django.utils import timezone
+from rest_framework import serializers
+from rest_framework.decorators import api_view
+from rest_framework.response import Response
+
+from api.lib import document_email as de
+from api.lib.errors import ApiError
+from api.lib.validate import int_param, parse
+from api.lib.xlsx_report import build_report
+from api.models import Client, ClientReportSettings
+from api.reports import forecast as fc
+from api.reports import reminders, weekly
+from api.reports.jobs import JOBS, automation, run
+from api.reports.wcc_pending import wcc_pending
+
+XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+
+
+def _xlsx(data, filename):
+    resp = HttpResponse(data, content_type=XLSX)
+    resp["Content-Disposition"] = f'attachment; filename="{filename}"'
+    return resp
+
+
+def _date(value, name):
+    try:
+        return date.fromisoformat(value) if value else None
+    except ValueError:
+        raise ApiError(f"{name} must be YYYY-MM-DD", 400)
+
+
+@api_view(["GET"])
+def cash_forecast(request):
+    p = request.query_params
+    weeks = max(1, min(52, int_param(p.get("weeks")) or 12))
+    return Response(fc.forecast(weeks, int_param(p.get("clientId")), p.get("currency") or None))
+
+
+WCC_COLUMNS = [
+    ("wccNumber", "WCC", 18), ("clientCode", "Client", 10), ("wccType", "Type", 10),
+    ("jobDescription", "Job description", 40), ("wellName", "Well", 18), ("poNumber", "PO", 16),
+    ("invoicingSourceType", "Source", 12), ("invoicingSourceDate", "Source date", 12),
+    ("linesPending", "Lines pending", 10), ("linesTotal", "Lines", 8),
+    ("pendingUsd", "Pending USD", 14), ("pendingNgn", "Pending NGN", 16), ("daysWaiting", "Days waiting", 10),
+]
+
+
+@api_view(["GET"])
+def wccs_to_invoice(request):
+    rows = wcc_pending(int_param(request.query_params.get("clientId")))
+    if request.query_params.get("format") == "xlsx":
+        return _xlsx(build_report("WCCs waiting to be invoiced", WCC_COLUMNS, rows, ("pendingUsd", "pendingNgn")),
+                     "WCCs_To_Invoice.xlsx")
+    return Response({
+        "rows": rows,
+        "totals": {
+            "count": len(rows),
+            "usd": round(sum(r["pendingUsd"] for r in rows), 2),
+            "ngn": round(sum(r["pendingNgn"] for r in rows), 2),
+        },
+    })
+
+
+@api_view(["GET"])
+def weekly_report(request):
+    """?start=&end= (default last Mon-Sun) &format=xlsx"""
+    p = request.query_params
+    start, end = _date(p.get("start"), "start"), _date(p.get("end"), "end")
+    if not start or not end:
+        start, end = weekly.last_week()
+    if end < start:
+        raise ApiError("end is before start", 400)
+    data = weekly.build(start, end)
+    if p.get("format") == "xlsx":
+        return _xlsx(weekly.workbook(data), weekly.file_name(data))
+    return Response(data)
+
+
+class WeeklySendBody(serializers.Serializer):
+    start = serializers.DateField(required=False)
+    end = serializers.DateField(required=False)
+    recipients = serializers.ListField(child=serializers.CharField(), required=False)
+
+
+@api_view(["POST"])
+def weekly_report_send(request):
+    body = parse(WeeklySendBody, request.data)
+    start, end = body.get("start"), body.get("end")
+    if not start or not end:
+        start, end = weekly.last_week()
+    result = weekly.send_weekly_report(start, end, body.get("recipients"))
+    if result["status"] != "SENT":
+        raise ApiError(f"Report not sent: {result['error']}", 502 if result["error"] != "No recipients" else 400)
+    return Response(result)
+
+
+@api_view(["GET"])
+def reminders_preview(request):
+    return Response(reminders.preview(int_param(request.query_params.get("minDays"))))
+
+
+class ReminderSendBody(serializers.Serializer):
+    clientIds = serializers.ListField(child=serializers.IntegerField(), allow_empty=False)
+    minDays = serializers.IntegerField(required=False, min_value=0)
+
+
+@api_view(["POST"])
+def reminders_send(request):
+    body = parse(ReminderSendBody, request.data)
+    return Response({"results": reminders.send_reminders(set(body["clientIds"]), request.user, body.get("minDays"))})
+
+
+def _automation_json(a):
+    return {
+        "remindersEnabled": a.reminders_enabled,
+        "reminderMinDaysOverdue": a.reminder_min_days_overdue,
+        "weeklyReportEnabled": a.weekly_report_enabled,
+        "weeklyReportRecipients": a.weekly_report_recipients or [],
+        "weeklySapEnabled": a.weekly_sap_enabled,
+        "sapBatchRecipients": a.sap_batch_recipients or [],
+        "schedule": {
+            "reminders": "Mondays 08:00 (Lagos)",
+            "weekly-report": "Mondays 07:00 (Lagos)",
+            "weekly-sap": "Fridays 15:00 (Lagos)",
+        },
+    }
+
+
+class AutomationBody(serializers.Serializer):
+    remindersEnabled = serializers.BooleanField(required=False)
+    reminderMinDaysOverdue = serializers.IntegerField(required=False, min_value=0, max_value=365)
+    weeklyReportEnabled = serializers.BooleanField(required=False)
+    weeklyReportRecipients = serializers.ListField(child=serializers.CharField(), required=False)
+    weeklySapEnabled = serializers.BooleanField(required=False)
+    sapBatchRecipients = serializers.ListField(child=serializers.CharField(), required=False)
+
+
+@api_view(["GET", "PUT"])
+def automation_settings(request):
+    a = automation()
+    if request.method == "PUT":
+        b = parse(AutomationBody, request.data)
+        for src, dst in (
+            ("remindersEnabled", "reminders_enabled"),
+            ("reminderMinDaysOverdue", "reminder_min_days_overdue"),
+            ("weeklyReportEnabled", "weekly_report_enabled"),
+            ("weeklySapEnabled", "weekly_sap_enabled"),
+        ):
+            if src in b:
+                setattr(a, dst, b[src])
+        if "weeklyReportRecipients" in b:
+            a.weekly_report_recipients = de.clean_emails(b["weeklyReportRecipients"])
+        if "sapBatchRecipients" in b:
+            a.sap_batch_recipients = de.clean_emails(b["sapBatchRecipients"])
+        a.updated_at = timezone.now()
+        a.save()
+    return Response(_automation_json(a))
+
+
+@api_view(["POST"])
+def run_job(request, job):
+    """Run a job now (ignores the on/off switch)."""
+    if job not in JOBS:
+        raise ApiError("Unknown job", 404)
+    return Response(run(job, force=True))
+
+
+class ReportSettingsBody(serializers.Serializer):
+    label = serializers.CharField(max_length=100, allow_blank=True, required=False)
+    splitKeywords = serializers.ListField(child=serializers.CharField(max_length=50), required=False)
+
+
+@api_view(["GET", "PUT"])
+def client_report_settings(request, client_id):
+    if not Client.objects.filter(id=client_id).exists():
+        raise ApiError("Client not found", 404)
+    obj = ClientReportSettings.objects.filter(client_id=client_id).first()
+    if request.method == "PUT":
+        b = parse(ReportSettingsBody, request.data)
+        obj = obj or ClientReportSettings(client_id=client_id)
+        if "label" in b:
+            obj.label = b["label"].strip()
+        if "splitKeywords" in b:
+            obj.split_keywords = [k.strip() for k in b["splitKeywords"] if k.strip()]
+        obj.updated_at = timezone.now()
+        obj.save()
+    return Response({
+        "clientId": client_id,
+        "label": obj.label if obj else "",
+        "splitKeywords": obj.split_keywords if obj else [],
+    })

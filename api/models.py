@@ -1,0 +1,751 @@
+"""
+Models for the existing Uniterm Invoice database.
+
+The original tables already exist (created by the old Drizzle schema,
+copied from Supabase), so their models are `managed = False`: Django reads
+and writes rows but never creates or alters them. The new tables at the
+bottom of this file are normal Django models created by
+`python manage.py migrate` (api/migrations).
+
+Field and column names mirror the old Drizzle schema exactly.
+"""
+import uuid
+
+from django.db import models
+from django.utils import timezone
+
+CURRENCIES = [("NGN", "NGN"), ("USD", "USD")]
+
+
+def new_uuid():
+    return str(uuid.uuid4())
+
+
+class Unmanaged(models.Model):
+    class Meta:
+        abstract = True
+        managed = False
+
+
+# --------------------------------------------------------------------------
+# Auth
+# --------------------------------------------------------------------------
+
+
+class AppUser(Unmanaged):
+    id = models.CharField(primary_key=True, max_length=64, default=new_uuid)
+    email = models.CharField(max_length=320, unique=True)
+    first_name = models.CharField(max_length=255, null=True, blank=True)
+    last_name = models.CharField(max_length=255, null=True, blank=True)
+    profile_image_url = models.CharField(max_length=2000, null=True, blank=True)
+    signature = models.CharField(max_length=2000, null=True, blank=True)
+    position = models.CharField(max_length=255, null=True, blank=True)
+    # Old rows: Node scrypt "saltHex:hashHex". New/rehashed rows: Argon2id.
+    password_hash = models.CharField(max_length=512, null=True, blank=True)
+    mfa_enabled = models.BooleanField(default=False)
+    mfa_secret = models.CharField(max_length=255, null=True, blank=True)
+    mfa_backup_codes = models.JSONField(null=True, blank=True)
+    # Added by migration 0002 (ALTER TABLE). VIEWER < PREPARER < APPROVER < ADMIN.
+    role = models.CharField(max_length=10, default="PREPARER")
+    created_at = models.DateTimeField(default=timezone.now)
+    updated_at = models.DateTimeField(default=timezone.now)
+
+    class Meta(Unmanaged.Meta):
+        db_table = "users"
+
+    # DRF checks these on request.user
+    is_authenticated = True
+    is_active = True
+
+    @property
+    def full_name(self):
+        name = " ".join(p for p in [self.first_name, self.last_name] if p).strip()
+        return name or self.email or ""
+
+
+class Session(Unmanaged):
+    id = models.CharField(primary_key=True, max_length=64, default=new_uuid)
+    user = models.ForeignKey(AppUser, on_delete=models.CASCADE, db_column="user_id", related_name="+")
+    token = models.CharField(max_length=128, unique=True)  # sha256 hex of the raw token
+    expires_at = models.DateTimeField()
+    user_agent = models.CharField(max_length=1000, null=True, blank=True)
+    ip_address = models.CharField(max_length=100, null=True, blank=True)
+
+    class Meta(Unmanaged.Meta):
+        db_table = "sessions"
+
+
+# --------------------------------------------------------------------------
+# Settings, clients, bank accounts
+# --------------------------------------------------------------------------
+
+
+class CompanySettings(Unmanaged):
+    id = models.AutoField(primary_key=True)
+    name = models.TextField(default="")
+    updated_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta(Unmanaged.Meta):
+        db_table = "company_settings"
+
+
+class Client(Unmanaged):
+    id = models.AutoField(primary_key=True)
+    code = models.TextField(unique=True)
+    name = models.TextField()
+    payment_terms_days = models.IntegerField(default=15)
+    address_lines = models.JSONField(default=list)
+    uses_wcc = models.BooleanField(default=False)
+    uses_catering_breakdown = models.BooleanField(default=False)
+    uses_rig_rate_breakdown = models.BooleanField(default=False)
+    wcc_vendor_number = models.TextField(null=True, blank=True)
+    wcc_agreement_no = models.TextField(null=True, blank=True)
+    created_at = models.DateTimeField(default=timezone.now)
+    updated_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta(Unmanaged.Meta):
+        db_table = "clients"
+
+
+class BankAccount(Unmanaged):
+    id = models.AutoField(primary_key=True)
+    bank_name = models.TextField()
+    bank_address = models.TextField(null=True, blank=True)
+    branch = models.TextField(null=True, blank=True)
+    account_name = models.TextField()
+    account_number = models.TextField()
+    sort_code = models.TextField(null=True, blank=True)
+    swift_code = models.TextField(null=True, blank=True)
+    aba_number = models.TextField(null=True, blank=True)
+    correspondent_bank_name = models.TextField(null=True, blank=True)
+    correspondent_bank_address = models.TextField(null=True, blank=True)
+    correspondent_account_number = models.TextField(null=True, blank=True)
+    correspondent_swift_code = models.TextField(null=True, blank=True)
+    currency = models.CharField(max_length=3, choices=CURRENCIES)
+    active = models.BooleanField(default=True)
+    created_at = models.DateTimeField(default=timezone.now)
+    updated_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta(Unmanaged.Meta):
+        db_table = "bank_accounts"
+
+
+class ClientDefaultBankAccount(models.Model):
+    """NEW (migration 0001): default bank account per client per currency."""
+
+    id = models.AutoField(primary_key=True)
+    client = models.ForeignKey(Client, on_delete=models.CASCADE, db_column="client_id", related_name="+")
+    currency = models.CharField(max_length=3, choices=CURRENCIES)
+    bank_account = models.ForeignKey(
+        BankAccount, on_delete=models.CASCADE, db_column="bank_account_id", related_name="+"
+    )
+    created_at = models.DateTimeField(default=timezone.now)
+    updated_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        db_table = "client_default_bank_accounts"
+        constraints = [
+            models.UniqueConstraint(fields=["client", "currency"], name="client_default_bank_accounts_client_currency_unique")
+        ]
+
+
+# --------------------------------------------------------------------------
+# Locations
+# --------------------------------------------------------------------------
+
+
+class Location(Unmanaged):
+    id = models.AutoField(primary_key=True)
+    client = models.ForeignKey(Client, on_delete=models.DO_NOTHING, db_column="client_id", related_name="+")
+    name = models.TextField()
+    company_share_percent = models.DecimalField(max_digits=5, decimal_places=2)
+    active = models.BooleanField(default=True)
+    wcc_well_name = models.TextField(null=True, blank=True)
+    wcc_network_act = models.TextField(null=True, blank=True)
+    created_at = models.DateTimeField(default=timezone.now)
+    updated_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta(Unmanaged.Meta):
+        db_table = "locations"
+
+
+class LocationRate(Unmanaged):
+    id = models.AutoField(primary_key=True)
+    location = models.ForeignKey(Location, on_delete=models.DO_NOTHING, db_column="location_id", related_name="+")
+    name = models.TextField()
+    ngn_daily_rate = models.DecimalField(max_digits=20, decimal_places=4, default=0)
+    usd_daily_rate = models.DecimalField(max_digits=20, decimal_places=4, default=0)
+    active = models.BooleanField(default=True)
+    agreement_no = models.TextField(null=True, blank=True)
+    created_at = models.DateTimeField(default=timezone.now)
+    updated_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta(Unmanaged.Meta):
+        db_table = "location_rates"
+
+
+CATERING_CATEGORIES = [
+    "EXTRA_BREAKFAST",
+    "EXTRA_LUNCH_DINNER",
+    "FULL_ACCOMMODATION",
+    "ACCOMMODATION_WITHOUT_FOOD",
+]
+
+
+class LocationCateringPrice(Unmanaged):
+    id = models.AutoField(primary_key=True)
+    location = models.ForeignKey(Location, on_delete=models.DO_NOTHING, db_column="location_id", related_name="+")
+    category = models.CharField(max_length=40)
+    ngn_daily_rate = models.DecimalField(max_digits=20, decimal_places=4, default=0)
+    usd_daily_rate = models.DecimalField(max_digits=20, decimal_places=4, default=0)
+    agreement_no = models.TextField(null=True, blank=True)
+    created_at = models.DateTimeField(default=timezone.now)
+    updated_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta(Unmanaged.Meta):
+        db_table = "location_catering_prices"
+
+
+class LocationPaymentSplit(Unmanaged):
+    id = models.AutoField(primary_key=True)
+    location = models.ForeignKey(Location, on_delete=models.DO_NOTHING, db_column="location_id", related_name="+")
+    bank_account = models.ForeignKey(
+        BankAccount, on_delete=models.DO_NOTHING, db_column="bank_account_id", related_name="+"
+    )
+    split_type = models.CharField(max_length=10, default="PERCENT")  # PERCENT | CURRENCY
+    percent = models.DecimalField(max_digits=5, decimal_places=2, null=True, blank=True)
+    payable_in = models.CharField(max_length=3, default="USD")
+    created_at = models.DateTimeField(default=timezone.now)
+    updated_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta(Unmanaged.Meta):
+        db_table = "location_payment_splits"
+
+
+# --------------------------------------------------------------------------
+# Shared payment ledger columns
+# --------------------------------------------------------------------------
+
+
+class PaymentColumns(models.Model):
+    id = models.AutoField(primary_key=True)
+    payment_date = models.TextField()
+    gross_amount = models.DecimalField(max_digits=20, decimal_places=4)
+    vat_deducted = models.DecimalField(max_digits=20, decimal_places=4, null=True, blank=True)
+    wht_amount = models.DecimalField(max_digits=20, decimal_places=4, null=True, blank=True)
+    ncd_amount = models.DecimalField(max_digits=20, decimal_places=4, null=True, blank=True)
+    cabotage_tax_amount = models.DecimalField(max_digits=20, decimal_places=4, null=True, blank=True)
+    bank_charges = models.DecimalField(max_digits=20, decimal_places=4, null=True, blank=True)
+    net_amount_received = models.DecimalField(max_digits=20, decimal_places=4)
+    reference = models.TextField(null=True, blank=True)
+    created_at = models.DateTimeField(default=timezone.now)
+    updated_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        abstract = True
+        managed = False
+
+
+class DocumentColumns(models.Model):
+    id = models.AutoField(primary_key=True)
+    object_path = models.TextField()
+    filename = models.TextField()
+    content_type = models.TextField()
+    sort_order = models.IntegerField(default=0)
+    created_at = models.DateTimeField(default=timezone.now)
+
+    class Meta:
+        abstract = True
+        managed = False
+
+
+# --------------------------------------------------------------------------
+# Invoices
+# --------------------------------------------------------------------------
+
+
+class Invoice(Unmanaged):
+    id = models.AutoField(primary_key=True)
+    invoice_number = models.TextField(unique=True)
+    invoice_date = models.TextField()
+    invoice_type = models.CharField(max_length=10)  # PO | NON_PO | NONE
+    client = models.ForeignKey(Client, on_delete=models.DO_NOTHING, db_column="client_id", related_name="+")
+    po_number = models.TextField(null=True, blank=True)
+    description = models.TextField(null=True, blank=True)
+    non_po_ref_no = models.TextField(null=True, blank=True)
+    se_number = models.TextField(null=True, blank=True)
+    rig_well_name = models.TextField()
+    period = models.TextField()
+    contract_no = models.TextField(null=True, blank=True)
+    currency = models.CharField(max_length=3)
+    markup_percent = models.DecimalField(max_digits=5, decimal_places=2, default=10)
+    line_items = models.JSONField(default=list)
+    sub_total_a = models.DecimalField(max_digits=20, decimal_places=4)
+    service_charge = models.DecimalField(max_digits=20, decimal_places=4)
+    apply_vat_on_subtotal = models.BooleanField(default=False, db_column="applyvatonsubtotal")
+    sub_total_b = models.DecimalField(max_digits=20, decimal_places=4)
+    vat = models.DecimalField(max_digits=20, decimal_places=4)
+    total = models.DecimalField(max_digits=20, decimal_places=4)
+    is_split = models.BooleanField(default=False)
+    split_percent = models.DecimalField(max_digits=5, decimal_places=2, null=True, blank=True)
+    split_currency = models.CharField(max_length=3, null=True, blank=True)
+    split_amount = models.DecimalField(max_digits=20, decimal_places=4, null=True, blank=True)
+    split_batch_id = models.TextField(null=True, blank=True)
+    prepared_by = models.TextField(null=True, blank=True)
+    prepared_by_position = models.TextField(null=True, blank=True)
+    prepared_by_signature = models.TextField(null=True, blank=True)
+    bank_account = models.ForeignKey(
+        BankAccount, on_delete=models.DO_NOTHING, db_column="bank_account_id", null=True, related_name="+"
+    )
+    bank_account_snapshot = models.JSONField(null=True, blank=True)
+    sent_date = models.TextField(null=True, blank=True)
+    due_date = models.TextField(null=True, blank=True)
+    rejected_date = models.TextField(null=True, blank=True)
+    resubmitted_date = models.TextField(null=True, blank=True)
+    posted = models.BooleanField(default=False)
+    sap_sales_order_number = models.TextField(null=True, blank=True)
+    sap_invoice_number = models.TextField(null=True, blank=True)
+    paid = models.BooleanField(default=False)
+    payment_advice_number = models.TextField(null=True, blank=True)
+    created_at = models.DateTimeField(default=timezone.now)
+    updated_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta(Unmanaged.Meta):
+        db_table = "invoices"
+
+
+class InvoicePayment(PaymentColumns):
+    invoice = models.ForeignKey(Invoice, on_delete=models.CASCADE, db_column="invoice_id", related_name="+")
+
+    class Meta(PaymentColumns.Meta):
+        db_table = "invoice_payments"
+
+
+class InvoiceDocument(DocumentColumns):
+    invoice = models.ForeignKey(Invoice, on_delete=models.CASCADE, db_column="invoice_id", related_name="+")
+
+    class Meta(DocumentColumns.Meta):
+        db_table = "invoice_documents"
+
+
+# --------------------------------------------------------------------------
+# Location invoices
+# --------------------------------------------------------------------------
+
+
+class LocationInvoice(Unmanaged):
+    id = models.AutoField(primary_key=True)
+    invoice_number = models.TextField(unique=True)
+    kind = models.CharField(max_length=10)  # RIG_RATE | CATERING
+    se_number = models.TextField(null=True, blank=True)
+    po_number = models.TextField(null=True, blank=True)
+    location = models.ForeignKey(Location, on_delete=models.DO_NOTHING, db_column="location_id", related_name="+")
+    location_name = models.TextField()
+    client = models.ForeignKey(Client, on_delete=models.DO_NOTHING, db_column="client_id", related_name="+")
+    client_name = models.TextField()
+    period = models.TextField()
+    invoice_date = models.TextField()
+    currency = models.TextField(default="USD")
+    split_batch_id = models.TextField()
+    prepared_by = models.TextField(null=True, blank=True)
+    prepared_by_position = models.TextField(null=True, blank=True)
+    prepared_by_signature = models.TextField(null=True, blank=True)
+    split_percent = models.DecimalField(max_digits=5, decimal_places=2, null=True, blank=True)
+    bank_account = models.ForeignKey(
+        BankAccount, on_delete=models.DO_NOTHING, db_column="bank_account_id", related_name="+"
+    )
+    bank_account_snapshot = models.JSONField()
+    sub_total = models.DecimalField(max_digits=20, decimal_places=4)
+    split_amount = models.DecimalField(max_digits=20, decimal_places=4)
+    vat = models.DecimalField(max_digits=20, decimal_places=4)
+    total = models.DecimalField(max_digits=20, decimal_places=4)
+    posted = models.BooleanField(default=False)
+    paid = models.BooleanField(default=False)
+    sent_date = models.TextField(null=True, blank=True)
+    due_date = models.TextField(null=True, blank=True)
+    rejected_date = models.TextField(null=True, blank=True)
+    resubmitted_date = models.TextField(null=True, blank=True)
+    payment_advice_number = models.TextField(null=True, blank=True)
+    # Added by migration 0001 (ALTER TABLE): SAP references, like general invoices have.
+    sap_sales_order_number = models.TextField(null=True, blank=True)
+    sap_invoice_number = models.TextField(null=True, blank=True)
+    created_at = models.DateTimeField(default=timezone.now)
+    updated_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta(Unmanaged.Meta):
+        db_table = "location_invoices"
+
+
+class LocationInvoiceRateLine(Unmanaged):
+    id = models.AutoField(primary_key=True)
+    location_invoice = models.ForeignKey(
+        LocationInvoice, on_delete=models.CASCADE, db_column="location_invoice_id", related_name="+"
+    )
+    rate_name = models.TextField()
+    currency = models.CharField(max_length=3, default="USD")
+    daily_rate = models.DecimalField(max_digits=20, decimal_places=4)
+    hours_worked = models.DecimalField(max_digits=10, decimal_places=3, null=True, blank=True)
+    days = models.DecimalField(max_digits=10, decimal_places=3, null=True, blank=True)
+    company_share_percent = models.DecimalField(max_digits=5, decimal_places=2, null=True, blank=True)
+    billable_days = models.DecimalField(max_digits=10, decimal_places=3)
+    amount = models.DecimalField(max_digits=20, decimal_places=4)
+
+    class Meta(Unmanaged.Meta):
+        db_table = "location_invoice_rate_lines"
+
+
+class LocationInvoiceCateringLine(Unmanaged):
+    id = models.AutoField(primary_key=True)
+    location_invoice = models.ForeignKey(
+        LocationInvoice, on_delete=models.CASCADE, db_column="location_invoice_id", related_name="+"
+    )
+    category = models.CharField(max_length=40)
+    currency = models.CharField(max_length=3, default="USD")
+    unit_price = models.DecimalField(max_digits=20, decimal_places=4)
+    quantity = models.IntegerField()
+    amount = models.DecimalField(max_digits=20, decimal_places=4)
+
+    class Meta(Unmanaged.Meta):
+        db_table = "location_invoice_catering_lines"
+
+
+class LocationInvoicePayment(PaymentColumns):
+    location_invoice = models.ForeignKey(
+        LocationInvoice, on_delete=models.CASCADE, db_column="location_invoice_id", related_name="+"
+    )
+
+    class Meta(PaymentColumns.Meta):
+        db_table = "location_invoice_payments"
+
+
+class LocationInvoiceDocument(DocumentColumns):
+    location_invoice = models.ForeignKey(
+        LocationInvoice, on_delete=models.CASCADE, db_column="location_invoice_id", related_name="+"
+    )
+
+    class Meta(DocumentColumns.Meta):
+        db_table = "location_invoice_documents"
+
+
+# --------------------------------------------------------------------------
+# Debit notes
+# --------------------------------------------------------------------------
+
+
+class DebitNote(Unmanaged):
+    id = models.AutoField(primary_key=True)
+    debit_note_number = models.TextField(unique=True)
+    client = models.ForeignKey(Client, on_delete=models.DO_NOTHING, db_column="client_id", related_name="+")
+    date = models.TextField()
+    description = models.TextField()
+    amount = models.DecimalField(max_digits=20, decimal_places=4)
+    currency = models.CharField(max_length=3)
+    prepared_by = models.TextField(null=True, blank=True)
+    prepared_by_position = models.TextField(null=True, blank=True)
+    prepared_by_signature = models.TextField(null=True, blank=True)
+    sent_date = models.TextField(null=True, blank=True)
+    rejected_date = models.TextField(null=True, blank=True)
+    resubmitted_date = models.TextField(null=True, blank=True)
+    paid = models.BooleanField(default=False)
+    paid_date = models.TextField(null=True, blank=True)
+    created_at = models.DateTimeField(default=timezone.now)
+    updated_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta(Unmanaged.Meta):
+        db_table = "debit_notes"
+
+
+class DebitNotePayment(PaymentColumns):
+    debit_note = models.ForeignKey(DebitNote, on_delete=models.CASCADE, db_column="debit_note_id", related_name="+")
+
+    class Meta(PaymentColumns.Meta):
+        db_table = "debit_note_payments"
+
+
+class DebitNoteDocument(DocumentColumns):
+    debit_note = models.ForeignKey(DebitNote, on_delete=models.CASCADE, db_column="debit_note_id", related_name="+")
+
+    class Meta(DocumentColumns.Meta):
+        db_table = "debit_note_documents"
+
+
+# --------------------------------------------------------------------------
+# WCC (work completion certificates)
+# --------------------------------------------------------------------------
+
+
+class Wcc(Unmanaged):
+    id = models.AutoField(primary_key=True)
+    wcc_number = models.TextField(unique=True)
+    wcc_type = models.CharField(max_length=10, default="NORMAL")
+    client = models.ForeignKey(Client, on_delete=models.DO_NOTHING, db_column="client_id", related_name="+")
+    vendor_number = models.TextField(null=True, blank=True)
+    vendor_name = models.TextField(null=True, blank=True)
+    agreement_no = models.TextField(null=True, blank=True)
+    po_number = models.TextField(null=True, blank=True)
+    well_name = models.TextField(null=True, blank=True)
+    job_description = models.TextField(null=True, blank=True)
+    service_entry_number = models.TextField(null=True, blank=True)
+    network_act = models.TextField(null=True, blank=True)
+    remarks = models.TextField(null=True, blank=True)
+    total_usd = models.DecimalField(max_digits=20, decimal_places=2, null=True, blank=True)
+    total_ngn = models.DecimalField(max_digits=20, decimal_places=2, null=True, blank=True)
+    prepared_by_name = models.TextField(null=True, blank=True)
+    prepared_by_title = models.TextField(null=True, blank=True)
+    invoicing_source_type = models.CharField(max_length=20, null=True, blank=True)
+    invoicing_source_date = models.TextField(null=True, blank=True)
+    created_at = models.DateTimeField(default=timezone.now)
+    updated_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta(Unmanaged.Meta):
+        db_table = "wccs"
+
+
+class WccLineItem(Unmanaged):
+    id = models.AutoField(primary_key=True)
+    wcc = models.ForeignKey(Wcc, on_delete=models.CASCADE, db_column="wcc_id", related_name="+")
+    agreement_service_item_number = models.TextField(null=True, blank=True)
+    description = models.TextField()
+    quantity = models.DecimalField(max_digits=10, decimal_places=4, null=True, blank=True)
+    actual_qty = models.DecimalField(max_digits=10, decimal_places=4, null=True, blank=True)
+    uom = models.TextField(null=True, blank=True)
+    split_percent = models.DecimalField(max_digits=5, decimal_places=2, null=True, blank=True)
+    effective_qty = models.DecimalField(max_digits=10, decimal_places=4, null=True, blank=True)
+    rate_usd = models.DecimalField(max_digits=20, decimal_places=2, null=True, blank=True)
+    rate_ngn = models.DecimalField(max_digits=20, decimal_places=2, null=True, blank=True)
+    amount_usd = models.DecimalField(max_digits=20, decimal_places=2, null=True, blank=True)
+    amount_ngn = models.DecimalField(max_digits=20, decimal_places=2, null=True, blank=True)
+    line_role = models.TextField(null=True, blank=True)
+    po_number = models.TextField(null=True, blank=True)
+    service_entry_number = models.TextField(null=True, blank=True)
+    converted_to_po = models.BooleanField(default=False)
+
+    class Meta(Unmanaged.Meta):
+        db_table = "wcc_line_items"
+
+
+class WccDocument(DocumentColumns):
+    wcc = models.ForeignKey(Wcc, on_delete=models.CASCADE, db_column="wcc_id", related_name="+")
+
+    class Meta(DocumentColumns.Meta):
+        db_table = "wcc_documents"
+
+
+# --------------------------------------------------------------------------
+# NEW tables below are managed by Django migrations (api/migrations).
+# --------------------------------------------------------------------------
+
+# Email
+
+
+class EmailSettings(models.Model):
+    """Single row, id=1. General CC applied to every outgoing document email."""
+
+    id = models.AutoField(primary_key=True)
+    general_cc = models.JSONField(default=list)
+    reply_to = models.TextField(null=True, blank=True)
+    updated_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        db_table = "email_settings"
+
+
+class ClientEmailSettings(models.Model):
+    """Per-client 'To' list (and optional extra CC) used when sending to the client."""
+
+    id = models.AutoField(primary_key=True)
+    client = models.OneToOneField(Client, on_delete=models.CASCADE, db_column="client_id", related_name="+")
+    to_emails = models.JSONField(default=list)
+    cc_emails = models.JSONField(default=list)
+    reminders_enabled = models.BooleanField(default=True)  # migration 0002
+    updated_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        db_table = "client_email_settings"
+
+
+DOCUMENT_TYPES = ["INVOICE", "LOCATION_INVOICE", "WCC", "REMINDER"]
+
+
+class EmailTemplate(models.Model):
+    """
+    Subject + body with {{placeholders}}. client=NULL is the default used
+    for any client without its own template for that document type.
+    """
+
+    id = models.AutoField(primary_key=True)
+    client = models.ForeignKey(
+        Client, on_delete=models.CASCADE, db_column="client_id", null=True, blank=True, related_name="+"
+    )
+    document_type = models.CharField(max_length=20)
+    subject = models.TextField()
+    body = models.TextField()
+    created_at = models.DateTimeField(default=timezone.now)
+    updated_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        db_table = "email_templates"
+        constraints = [
+            models.UniqueConstraint(
+                fields=["client", "document_type"],
+                condition=models.Q(client__isnull=False),
+                name="email_templates_client_type_unique",
+            ),
+            models.UniqueConstraint(
+                fields=["document_type"],
+                condition=models.Q(client__isnull=True),
+                name="email_templates_default_type_unique",
+            ),
+        ]
+
+
+class EmailLog(models.Model):
+    id = models.AutoField(primary_key=True)
+    document_type = models.CharField(max_length=20)
+    document_ids = models.JSONField(default=list)
+    client = models.ForeignKey(
+        Client, on_delete=models.SET_NULL, db_column="client_id", null=True, blank=True, related_name="+"
+    )
+    sent_by_user_id = models.CharField(max_length=64, null=True, blank=True)
+    to_emails = models.JSONField(default=list)
+    cc_emails = models.JSONField(default=list)
+    subject = models.TextField()
+    body = models.TextField()
+    attachments = models.JSONField(default=list)
+    status = models.CharField(max_length=10)  # SENT | FAILED
+    error = models.TextField(null=True, blank=True)
+    created_at = models.DateTimeField(default=timezone.now, db_index=True)
+
+    class Meta:
+        db_table = "email_logs"
+
+
+# SAP ByDesign sales-order uploads
+
+
+class SapSettings(models.Model):
+    """Single row, id=1. Defaults for every sales order upload file."""
+
+    id = models.AutoField(primary_key=True)
+    ship_from = models.CharField(max_length=20, default="UN1000")
+    item_type = models.CharField(max_length=60, default="Service - fixed price (project)")
+    location_sales_unit = models.CharField(max_length=20, default="U2000")
+    catering_product_usd = models.CharField(max_length=20, default="6003", blank=True)
+    catering_product_ngn = models.CharField(max_length=20, default="6005", blank=True)
+    rig_rate_product_usd = models.CharField(max_length=20, default="6001", blank=True)
+    rig_rate_product_ngn = models.CharField(max_length=20, default="", blank=True)
+    updated_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        db_table = "sap_settings"
+
+
+class SapClientConfig(models.Model):
+    """
+    How a client's invoices go into SAP ByD.
+    General invoices: sales unit + main product, plus the markup product when
+    there is a service charge; the no-markup product when there isn't.
+    Location invoices use the location settings (global unless overridden here).
+    """
+
+    id = models.AutoField(primary_key=True)
+    client = models.OneToOneField(Client, on_delete=models.CASCADE, db_column="client_id", related_name="+")
+    account_id = models.CharField(max_length=20)
+    sales_unit = models.CharField(max_length=20, blank=True, default="")
+    main_product = models.CharField(max_length=20, blank=True, default="")
+    markup_product = models.CharField(max_length=20, blank=True, default="")
+    no_markup_product = models.CharField(max_length=20, blank=True, default="")
+    location_sales_unit = models.CharField(max_length=20, blank=True, default="")
+    catering_product_usd = models.CharField(max_length=20, blank=True, default="")
+    catering_product_ngn = models.CharField(max_length=20, blank=True, default="")
+    rig_rate_product_usd = models.CharField(max_length=20, blank=True, default="")
+    rig_rate_product_ngn = models.CharField(max_length=20, blank=True, default="")
+    updated_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        db_table = "sap_client_configs"
+
+
+class SapUploadBatch(models.Model):
+    id = models.AutoField(primary_key=True)
+    posting_date = models.DateField()
+    created_by_user_id = models.CharField(max_length=64, null=True, blank=True)
+    file_count = models.IntegerField(default=0)
+    object_path = models.TextField(null=True, blank=True)  # zip in S3 (private-documents/)
+    created_at = models.DateTimeField(default=timezone.now, db_index=True)
+
+    class Meta:
+        db_table = "sap_upload_batches"
+
+
+class SapUploadItem(models.Model):
+    """One sales order file in a batch. Its existence = 'uploaded, awaiting SAP number'."""
+
+    id = models.AutoField(primary_key=True)
+    batch = models.ForeignKey(SapUploadBatch, on_delete=models.CASCADE, db_column="batch_id", related_name="items")
+    document_type = models.CharField(max_length=20)  # INVOICE | LOCATION_INVOICE
+    document_id = models.IntegerField()
+    invoice_number = models.TextField()
+    filename = models.TextField()
+    sender_id = models.CharField(max_length=40)  # GUID written into the file (I3)
+    created_at = models.DateTimeField(default=timezone.now)
+
+    class Meta:
+        db_table = "sap_upload_items"
+        indexes = [models.Index(fields=["document_type", "document_id"], name="sap_upload_items_doc_idx")]
+
+
+# Roles, audit, automations, reports (migration 0002)
+
+ROLES = ["VIEWER", "PREPARER", "APPROVER", "ADMIN"]
+
+
+class AuditLog(models.Model):
+    id = models.BigAutoField(primary_key=True)
+    user_id = models.CharField(max_length=64, null=True, blank=True)
+    user_email = models.CharField(max_length=320, null=True, blank=True)
+    method = models.CharField(max_length=10)
+    path = models.TextField()
+    status_code = models.IntegerField()
+    object_type = models.CharField(max_length=40, null=True, blank=True)
+    object_id = models.CharField(max_length=64, null=True, blank=True)
+    summary = models.JSONField(null=True, blank=True)  # request body, secrets removed
+    ip_address = models.CharField(max_length=100, null=True, blank=True)
+    created_at = models.DateTimeField(default=timezone.now, db_index=True)
+
+    class Meta:
+        db_table = "audit_logs"
+        indexes = [models.Index(fields=["object_type", "object_id"], name="audit_logs_object_idx")]
+
+
+class AutomationSettings(models.Model):
+    """Single row, id=1. Switches and recipients for the scheduled jobs."""
+
+    id = models.AutoField(primary_key=True)
+    reminders_enabled = models.BooleanField(default=False)
+    reminder_min_days_overdue = models.IntegerField(default=1)
+    weekly_report_enabled = models.BooleanField(default=False)
+    weekly_report_recipients = models.JSONField(default=list)
+    weekly_sap_enabled = models.BooleanField(default=False)
+    sap_batch_recipients = models.JSONField(default=list)
+    updated_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        db_table = "automation_settings"
+
+
+class ClientReportSettings(models.Model):
+    """
+    How a client appears in the Monday report: a display label (e.g. SPDC
+    shown as "Renaissance") and optional split keywords (e.g. SNEPCO split into
+    "SNEPCO NATT" / "SNEPCO Q7000" by matching rig/well or location names).
+    """
+
+    id = models.AutoField(primary_key=True)
+    client = models.OneToOneField(Client, on_delete=models.CASCADE, db_column="client_id", related_name="+")
+    label = models.CharField(max_length=100, blank=True, default="")
+    split_keywords = models.JSONField(default=list)
+    updated_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        db_table = "client_report_settings"

@@ -1,0 +1,383 @@
+"""
+Emailing invoices, location-invoice batches and WCCs.
+
+Each document is attached as one "package" PDF: the server-rendered
+document followed by its supporting documents (same as the browser's
+package download).
+
+Recipients
+- "client":   To = the client's saved To list; CC = general CC + client CC.
+- "internal": nothing pre-filled; the sender picks app users and/or types
+              addresses. The general CC is offered but can be removed.
+The UI shows these suggestions (preview) and sends back the final lists.
+"""
+import logging
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Callable
+from zoneinfo import ZoneInfo
+
+from django.core.exceptions import ValidationError as DjangoValidationError
+from django.core.validators import validate_email
+from django.utils import timezone
+
+from api.models import (
+    AppUser,
+    Client,
+    ClientEmailSettings,
+    CompanySettings,
+    EmailLog,
+    EmailSettings,
+    EmailTemplate,
+    Invoice,
+    InvoiceDocument,
+    LocationInvoice,
+    LocationInvoiceDocument,
+    Wcc,
+    WccDocument,
+)
+from api.pdf.invoices import (
+    fmt,
+    invoice_file_name,
+    invoice_pdf,
+    location_invoice_file_name,
+    location_invoice_pdf,
+    ordinal_date,
+)
+from api.pdf.letterhead import COMPANY_NAME
+from api.pdf.wcc import wcc_file_name, wcc_pdf
+
+from . import mailer, package, storage, templating
+from .errors import ApiError
+from .rows import row
+
+log = logging.getLogger(__name__)
+MAX_TOTAL_BYTES = 24 * 1024 * 1024  # most mailboxes (Turbify included) cap at ~25 MB
+LAGOS = ZoneInfo("Africa/Lagos")
+
+
+# ---------------------------------------------------------------- small helpers
+
+
+def clean_emails(values):
+    out, seen = [], set()
+    for v in values or []:
+        e = str(v or "").strip()
+        if not e or e.lower() in seen:
+            continue
+        try:
+            validate_email(e)
+        except DjangoValidationError:
+            raise ApiError(f"Not a valid email address: {e}", 400)
+        seen.add(e.lower())
+        out.append(e)
+    return out
+
+
+def signature_bytes(url):
+    """Signature images live in S3 under public-assets/. Never fetch arbitrary URLs."""
+    if not url:
+        return None
+    for marker in ("/api/storage/public-objects/", "/storage/v1/object/public/public-assets/"):
+        if marker in url:
+            try:
+                return storage.read_bytes(storage.public_key(url.split(marker, 1)[1].split("?")[0]))
+            except Exception:  # noqa: BLE001
+                log.warning("Signature not found in storage: %s", url)
+                return None
+    return None
+
+
+def user_dicts():
+    return [
+        {"firstName": u.first_name, "lastName": u.last_name, "email": u.email, "position": u.position}
+        for u in AppUser.objects.only("first_name", "last_name", "email", "position")
+    ]
+
+
+def company_name():
+    c = CompanySettings.objects.filter(id=1).first()
+    return (c.name or "").strip() if c and (c.name or "").strip() else COMPANY_NAME
+
+
+def client_dict(client: Client):
+    return row(client)
+
+
+def supporting(model, **filters):
+    return [
+        (d.filename, d.content_type, d.object_path) for d in model.objects.filter(**filters).order_by("sort_order")
+    ]
+
+
+def get_template(document_type, client_id):
+    t = EmailTemplate.objects.filter(document_type=document_type, client_id=client_id).first()
+    return t or EmailTemplate.objects.filter(document_type=document_type, client_id__isnull=True).first()
+
+
+def suggested_recipients(client_id, mode):
+    settings_row = EmailSettings.objects.filter(id=1).first()
+    general_cc = list(settings_row.general_cc or []) if settings_row else []
+    if mode != "client":
+        return [], general_cc
+    ces = ClientEmailSettings.objects.filter(client_id=client_id).first()
+    to = list(ces.to_emails or []) if ces else []
+    cc = general_cc + (list(ces.cc_emails or []) if ces else [])
+    return to, cc
+
+
+# ---------------------------------------------------------------- documents
+
+
+@dataclass
+class Item:
+    """One attachment: the rendered document plus its supporting files."""
+
+    filename: str
+    render: Callable[[], bytes]
+    supporting: list = field(default_factory=list)  # (filename, content_type, object_path)
+
+
+@dataclass
+class Bundle:
+    document_type: str
+    client: Client
+    ids: list
+    values: dict
+    items: list
+    on_sent_to_client: Callable[[], None] | None = None
+
+
+def _sender_values(user):
+    return {
+        "senderName": user.full_name if user else "",
+        "senderPosition": (user.position or "") if user else "",
+        "companyName": company_name(),
+    }
+
+
+def _mark_sent(model, ids, terms_days):
+    """Sending to the client counts as submission: fill an empty sent date (due date follows)."""
+    from api.views.invoices import apply_tracking
+
+    today = datetime.now(LAGOS).date().isoformat()
+    for obj in model.objects.filter(id__in=ids):
+        if not obj.sent_date:
+            apply_tracking(obj, {"sentDate": today}, terms_days)
+
+
+def invoice_bundle(invoice_id, user) -> Bundle:
+    from api.views.invoices import serialize_invoice
+
+    inv = Invoice.objects.filter(id=invoice_id).first()
+    if not inv:
+        raise ApiError("Invoice not found", 404)
+    client = Client.objects.get(id=inv.client_id)
+    data = serialize_invoice(inv)
+    amount_due = (inv.split_amount or 0) + inv.vat if inv.is_split else inv.total
+    values = {
+        "invoiceNumber": inv.invoice_number,
+        "invoiceDate": ordinal_date(inv.invoice_date),
+        "dueDate": ordinal_date(inv.due_date) if inv.due_date else "",
+        "clientName": client.name,
+        "clientCode": client.code,
+        "period": inv.period,
+        "description": inv.description or ((inv.line_items or [{}])[0] or {}).get("description", ""),
+        "currency": inv.split_currency if inv.is_split and inv.split_currency else inv.currency,
+        "amountDue": fmt(amount_due),
+        "total": fmt(inv.total),
+        "poNumber": inv.po_number or "",
+        "nonPoRefNo": inv.non_po_ref_no or "",
+        "rigWellName": inv.rig_well_name or "",
+        **_sender_values(user),
+    }
+    cdict = client_dict(client)
+    item = Item(
+        filename=invoice_file_name(data),
+        render=lambda: invoice_pdf(data, cdict, user_dicts(), signature_bytes(inv.prepared_by_signature)),
+        supporting=supporting(InvoiceDocument, invoice_id=inv.id),
+    )
+    return Bundle(
+        "INVOICE",
+        client,
+        [inv.id],
+        values,
+        [item],
+        on_sent_to_client=lambda: _mark_sent(Invoice, [inv.id], client.payment_terms_days),
+    )
+
+
+def location_batch_bundle(split_batch_id, user) -> Bundle:
+    from api.views.location_invoices import detail
+
+    invoices = list(LocationInvoice.objects.filter(split_batch_id=split_batch_id).order_by("id"))
+    if not invoices:
+        raise ApiError("No invoices found for this batch", 404)
+    client = Client.objects.get(id=invoices[0].client_id)
+    cdict = client_dict(client)
+    users = None
+    items = []
+    for inv in invoices:
+        data = detail(inv)
+
+        def render(data=data, inv=inv):
+            nonlocal users
+            users = users if users is not None else user_dicts()
+            return location_invoice_pdf(data, cdict, users, signature_bytes(inv.prepared_by_signature))
+
+        items.append(
+            Item(
+                filename=location_invoice_file_name(data),
+                render=render,
+                supporting=supporting(LocationInvoiceDocument, location_invoice_id=inv.id),
+            )
+        )
+    first = invoices[0]
+    values = {
+        "invoiceNumbers": ", ".join(i.invoice_number for i in invoices),
+        "invoiceList": "\n".join(f"- {i.invoice_number}: {i.currency} {fmt(i.total)}" for i in invoices),
+        "invoiceDate": ordinal_date(first.invoice_date),
+        "clientName": client.name,
+        "clientCode": client.code,
+        "locationName": first.location_name,
+        "kind": "Rig Rate" if first.kind == "RIG_RATE" else "Catering",
+        "period": first.period,
+        "poNumber": first.po_number or "",
+        "seNumber": first.se_number or "",
+        **_sender_values(user),
+    }
+    ids = [i.id for i in invoices]
+    return Bundle(
+        "LOCATION_INVOICE",
+        client,
+        ids,
+        values,
+        items,
+        on_sent_to_client=lambda: _mark_sent(LocationInvoice, ids, client.payment_terms_days),
+    )
+
+
+def wcc_bundle(wcc_id, user, use_effective_quantity_only=False) -> Bundle:
+    from api.views.wcc import wcc_detail
+
+    w = Wcc.objects.filter(id=wcc_id).first()
+    if not w:
+        raise ApiError("WCC not found", 404)
+    client = Client.objects.get(id=w.client_id)
+    data = wcc_detail(w)
+    cdict = client_dict(client)
+    sig_url = user.signature if user else None  # the WCC is signed by whoever sends it, as in the browser
+    item = Item(
+        filename=wcc_file_name(data),
+        render=lambda: wcc_pdf(data, cdict, signature_bytes(sig_url), use_effective_quantity_only),
+        supporting=supporting(WccDocument, wcc_id=w.id),
+    )
+    type_label = {"RIG_RATE": "Rig Rate", "CATERING": "Catering"}.get(w.wcc_type, "Normal")
+    values = {
+        "wccNumber": w.wcc_number,
+        "jobDescription": w.job_description or "",
+        "wellName": w.well_name or "",
+        "wccType": type_label,
+        "poNumber": w.po_number or "",
+        "serviceEntryNumber": w.service_entry_number or "",
+        "clientName": client.name,
+        "clientCode": client.code,
+        "totalUsd": fmt(w.total_usd) if w.total_usd else "",
+        "totalNgn": fmt(w.total_ngn) if w.total_ngn else "",
+        **_sender_values(user),
+    }
+    return Bundle("WCC", client, [w.id], values, [item])
+
+
+# ---------------------------------------------------------------- preview / send
+
+
+def preview(bundle: Bundle, mode: str) -> dict:
+    tpl = get_template(bundle.document_type, bundle.client.id)
+    subject_t, body_t = (tpl.subject, tpl.body) if tpl else ("", "")
+    to, cc = suggested_recipients(bundle.client.id, mode)
+    return {
+        "documentType": bundle.document_type,
+        "documentIds": bundle.ids,
+        "clientId": bundle.client.id,
+        "clientName": bundle.client.name,
+        "mode": mode,
+        "to": to,
+        "cc": cc,
+        "subject": templating.render(subject_t, bundle.values),
+        "body": templating.render(body_t, bundle.values),
+        "templateId": tpl.id if tpl else None,
+        "unknownPlaceholders": templating.unknown_placeholders(subject_t + "\n" + body_t, bundle.document_type),
+        "attachments": [
+            {"filename": i.filename, "supportingDocuments": [s[0] for s in i.supporting]} for i in bundle.items
+        ],
+    }
+
+
+def send(bundle: Bundle, user, *, mode, to, cc, user_ids, subject, body, mark_as_sent):
+    extra = [u.email for u in AppUser.objects.filter(id__in=user_ids or [])]
+    to = clean_emails(list(to or []) + extra)
+    cc = [e for e in clean_emails(cc) if e.lower() not in {t.lower() for t in to}]
+    if not to:
+        raise ApiError("Add at least one recipient", 400)
+    if not (subject or "").strip():
+        raise ApiError("Subject is required", 400)
+
+    attachments, warnings = [], []
+    for item in bundle.items:
+        files = []
+        for filename, content_type, object_path in item.supporting:
+            try:
+                files.append((filename, content_type, storage.read_bytes(storage.private_key(object_path))))
+            except Exception:  # noqa: BLE001
+                files.append((filename, content_type, None))
+        pdf, w = package.build_package(item.render(), files)
+        warnings += w
+        attachments.append((item.filename, "application/pdf", pdf))
+
+    size = sum(len(a[2]) for a in attachments)
+    if size > MAX_TOTAL_BYTES:
+        raise ApiError(
+            f"Attachments are {size / 1024 / 1024:.1f} MB, over the ~24 MB email limit. "
+            "Remove or compress some supporting documents.",
+            400,
+        )
+
+    settings_row = EmailSettings.objects.filter(id=1).first()
+    msg = mailer.build_message(
+        to=to,
+        cc=cc,
+        subject=subject.strip(),
+        body=body or "",
+        attachments=attachments,
+        reply_to=settings_row.reply_to if settings_row else None,
+    )
+    log_row = EmailLog(
+        document_type=bundle.document_type,
+        document_ids=bundle.ids,
+        client_id=bundle.client.id,
+        sent_by_user_id=user.id if user else None,
+        to_emails=to,
+        cc_emails=cc,
+        subject=subject.strip(),
+        body=body or "",
+        attachments=[{"filename": a[0], "size": len(a[2])} for a in attachments],
+        created_at=timezone.now(),
+    )
+    try:
+        mailer.send(msg, to + cc)
+    except Exception as exc:  # noqa: BLE001
+        log.exception("Email send failed")
+        log_row.status, log_row.error = "FAILED", str(exc)[:2000]
+        log_row.save(force_insert=True)
+        raise ApiError(f"Email could not be sent: {exc}", 502)
+
+    log_row.status = "SENT"
+    log_row.save(force_insert=True)
+    if mode == "client" and mark_as_sent and bundle.on_sent_to_client:
+        bundle.on_sent_to_client()
+    return {"status": "SENT", "logId": log_row.id, "to": to, "cc": cc, "warnings": warnings}
+
+
+def serialize_log(l: EmailLog) -> dict:
+    return row(l)

@@ -1,0 +1,389 @@
+"""
+NEW: bulk-create general invoices from an Excel (or CSV) sheet, using the
+client CODE instead of picking the client.
+
+One row per line item. Rows with the same "Invoice group" become one
+invoice. Invoice-level columns are read from the group's first row.
+Blank invoice number = next number for that client and month, same rule
+as the form (UNL<code>INV<yy><mm><seq>, SNEPCO: UNL<code><yy><mm><seq>).
+
+POST /api/invoices/bulk?dryRun=true  -> checks and shows what would be created
+POST /api/invoices/bulk              -> creates all, or nothing if any row is wrong
+GET  /api/invoices/bulk/template     -> the Excel template
+"""
+import csv
+import io
+import re
+from collections import OrderedDict
+from datetime import date, datetime
+from decimal import Decimal
+
+from django.db import transaction
+from django.http import HttpResponse
+from openpyxl import Workbook, load_workbook
+from openpyxl.styles import Font, PatternFill
+from openpyxl.utils import get_column_letter
+from openpyxl.worksheet.datavalidation import DataValidation
+from rest_framework.decorators import api_view
+from rest_framework.response import Response
+
+from api.lib import banks
+from api.lib.calc import calc_invoice_totals
+from api.lib.errors import ApiError
+from api.lib.validate import parse
+from api.models import Client, Invoice, LocationInvoice
+
+from .invoices import InvoiceBody, create_invoices, serialize_invoice
+
+MAX_ROWS = 2000
+MAX_BYTES = 5 * 1024 * 1024
+MONTHS = ["JANUARY", "FEBRUARY", "MARCH", "APRIL", "MAY", "JUNE", "JULY", "AUGUST",
+          "SEPTEMBER", "OCTOBER", "NOVEMBER", "DECEMBER"]
+
+# (key, header, width, required, note)
+COLUMNS = [
+    ("group", "Invoice group", 12, True, "Same value on every line of one invoice, e.g. 1, 1, 2"),
+    ("client", "Client code", 12, True, "e.g. BORR, HELIX, SNEPCO"),
+    ("date", "Invoice date", 13, True, "YYYY-MM-DD or a date cell"),
+    ("number", "Invoice number", 22, False, "Blank = next number automatically"),
+    ("type", "Type", 9, False, "PO, NON_PO or NONE. Blank = PO if a PO number is given, else NONE"),
+    ("po", "PO number", 16, False, ""),
+    ("nonpo", "Non-PO ref", 14, False, ""),
+    ("se", "SE number", 14, False, ""),
+    ("contract", "Contract no", 16, False, ""),
+    ("rig", "Rig / well", 18, True, ""),
+    ("period", "Period", 15, False, "Blank = month and year of the invoice date"),
+    ("description", "Invoice description", 30, False, ""),
+    ("currency", "Currency", 10, True, "NGN or USD"),
+    ("markup", "Markup %", 10, False, "Blank = 10. Use 0 for none"),
+    ("vatsub", "VAT on subtotal", 14, False, "Y or N. Blank = N"),
+    ("split", "Split", 18, False, "Blank = no split. e.g. NGN 50; USD 50"),
+    ("line", "Line description", 40, True, "One line item per row"),
+    ("qty", "Qty", 8, True, ""),
+    ("rate", "Rate", 14, True, ""),
+]
+HEADER_TO_KEY = {re.sub(r"[^a-z0-9]", "", h.lower()): k for k, h, *_ in COLUMNS}
+
+
+# ---------------------------------------------------------------- template
+
+
+@api_view(["GET"])
+def template(request):
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Invoices"
+    ws.append([h for _, h, *_ in COLUMNS])
+    for i, (_, _, width, required, note) in enumerate(COLUMNS, start=1):
+        cell = ws.cell(row=1, column=i)
+        cell.font = Font(bold=True, color="FFFFFF")
+        cell.fill = PatternFill("solid", fgColor="1F3864" if required else "5B7DB1")
+        ws.column_dimensions[get_column_letter(i)].width = width
+    ws.append([1, "BORR", date.today().isoformat(), "", "PO", "4500012345", "", "", "", "BORR NORVE", "", "",
+               "USD", 10, "N", "", "Manpower supply - Technician", 30, 450])
+    ws.append([1, "BORR", date.today().isoformat(), "", "PO", "4500012345", "", "", "", "BORR NORVE", "", "",
+               "USD", 10, "N", "", "Manpower supply - Supervisor", 30, 650])
+    ws.freeze_panes = "A2"
+    for col, values in (("E", "PO,NON_PO,NONE"), ("M", "NGN,USD"), ("O", "Y,N")):
+        dv = DataValidation(type="list", formula1=f'"{values}"', allow_blank=True)
+        dv.add(f"{col}2:{col}{MAX_ROWS + 1}")
+        ws.add_data_validation(dv)
+
+    help_ws = wb.create_sheet("How to fill")
+    help_ws.append(["Column", "Required", "Notes"])
+    for c in help_ws[1]:
+        c.font = Font(bold=True)
+    for _, h, _, required, note in COLUMNS:
+        help_ws.append([h, "Yes" if required else "", note])
+    help_ws.append([])
+    help_ws.append(["One row per line item. Rows with the same Invoice group become one invoice;"])
+    help_ws.append(["the invoice columns (client, date, PO...) are read from the group's first row."])
+    help_ws.append(["Delete the two example rows before uploading."])
+    help_ws.column_dimensions["A"].width = 22
+    help_ws.column_dimensions["C"].width = 70
+
+    out = io.BytesIO()
+    wb.save(out)
+    resp = HttpResponse(out.getvalue(), content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+    resp["Content-Disposition"] = 'attachment; filename="Bulk_Invoice_Template.xlsx"'
+    return resp
+
+
+# ---------------------------------------------------------------- reading
+
+
+def _cell(v):
+    if v is None:
+        return ""
+    if isinstance(v, datetime):
+        return v.date().isoformat()
+    if isinstance(v, date):
+        return v.isoformat()
+    if isinstance(v, float) and v.is_integer():
+        return str(int(v))
+    return str(v).strip()
+
+
+def _read_rows(upload):
+    name = (upload.name or "").lower()
+    data = upload.read()
+    if len(data) > MAX_BYTES:
+        raise ApiError("File is larger than 5 MB", 400)
+    if name.endswith(".csv"):
+        text = data.decode("utf-8-sig", errors="replace")
+        raw = list(csv.reader(io.StringIO(text)))
+    elif name.endswith((".xlsx", ".xlsm")):
+        try:
+            wb = load_workbook(io.BytesIO(data), read_only=True, data_only=True)
+        except Exception:  # noqa: BLE001
+            raise ApiError("Could not open the Excel file", 400)
+        ws = wb.worksheets[0]
+        raw = [list(r) for r in ws.iter_rows(values_only=True)]
+    else:
+        raise ApiError("Upload the .xlsx template (or a .csv with the same columns)", 400)
+
+    if not raw:
+        raise ApiError("The file is empty", 400)
+    keys = [HEADER_TO_KEY.get(re.sub(r"[^a-z0-9]", "", _cell(h).lower())) for h in raw[0]]
+    missing = [h for k, h, _, req, _ in COLUMNS if req and k not in keys]
+    if missing:
+        raise ApiError(f"Missing column(s): {', '.join(missing)}. Use the template.", 400)
+
+    rows = []
+    for n, values in enumerate(raw[1:], start=2):
+        r = {k: _cell(v) for k, v in zip(keys, values) if k}
+        if not any(r.values()):
+            continue
+        r["_row"] = n
+        rows.append(r)
+    if not rows:
+        raise ApiError("No rows found under the header", 400)
+    if len(rows) > MAX_ROWS:
+        raise ApiError(f"At most {MAX_ROWS} rows per upload", 400)
+    return rows
+
+
+def _num(value, label, errors, row):
+    try:
+        return float(Decimal(value.replace(",", "")))
+    except Exception:  # noqa: BLE001
+        errors.append(f"Row {row}: {label} '{value}' is not a number")
+        return None
+
+
+def _date(value, errors, row):
+    for fmt in ("%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y", "%d.%m.%Y"):
+        try:
+            return datetime.strptime(value[:10], fmt).date()
+        except ValueError:
+            continue
+    errors.append(f"Row {row}: invoice date '{value}' is not a date (use YYYY-MM-DD)")
+    return None
+
+
+def _splits(value, errors, row):
+    """'NGN 50; USD 50' -> [{"payableIn": "NGN", "percent": 50}, ...]"""
+    out = []
+    for part in re.split(r"[;,/]", value):
+        part = part.strip()
+        if not part:
+            continue
+        m = re.fullmatch(r"(NGN|USD)\s*[:=]?\s*([\d.]+)\s*%?", part, re.I)
+        if not m:
+            errors.append(f"Row {row}: split '{part}' should look like 'NGN 50'")
+            continue
+        out.append({"payableIn": m.group(1).upper(), "percent": float(m.group(2))})
+    return out
+
+
+# ---------------------------------------------------------------- numbering
+
+
+def _prefix(client_code, d: date):
+    yy, mm = f"{d.year % 100:02d}", f"{d.month:02d}"
+    base = f"UNL{client_code}"
+    return f"{base}{yy}{mm}" if client_code == "SNEPCO" else f"{base}INV{yy}{mm}"
+
+
+class Numbers:
+    """Next free numbers per prefix, counting invoices and location invoices."""
+
+    def __init__(self):
+        self.used = set(Invoice.objects.values_list("invoice_number", flat=True)) | set(
+            LocationInvoice.objects.values_list("invoice_number", flat=True)
+        )
+        self.top = {}
+
+    def taken(self, number):
+        return number in self.used
+
+    def reserve(self, prefix, count):
+        """Returns the first of `count` consecutive numbers under prefix."""
+        if prefix not in self.top:
+            top = 0
+            for n in self.used:
+                if n and n.startswith(prefix) and n[len(prefix):].isdigit():
+                    top = max(top, int(n[len(prefix):]))
+            self.top[prefix] = top
+        first = self.top[prefix] + 1
+        self.top[prefix] += count
+        for i in range(count):
+            self.used.add(f"{prefix}{first + i:02d}")
+        return f"{prefix}{first:02d}"
+
+    def add(self, number):
+        self.used.add(number)
+
+
+# ---------------------------------------------------------------- build
+
+
+def _build(rows):
+    """Groups rows into invoice bodies. Returns (plans, errors)."""
+    clients = {c.code.upper(): c for c in Client.objects.all()}
+    groups = OrderedDict()
+    for r in rows:
+        key = r.get("group") or f"row{r['_row']}"
+        groups.setdefault(key, []).append(r)
+
+    numbers = Numbers()
+    plans, errors = [], []
+    for key, lines in groups.items():
+        head, row = lines[0], lines[0]["_row"]
+        errs = []
+        client = clients.get(head.get("client", "").upper())
+        if not client:
+            errs.append(f"Row {row}: unknown client code '{head.get('client', '')}'")
+        d = _date(head.get("date", ""), errs, row) if head.get("date") else None
+        if not head.get("date"):
+            errs.append(f"Row {row}: invoice date is required")
+        currency = head.get("currency", "").upper()
+        if currency not in ("NGN", "USD"):
+            errs.append(f"Row {row}: currency must be NGN or USD")
+        if not head.get("rig"):
+            errs.append(f"Row {row}: rig / well is required")
+        po = head.get("po") or None
+        inv_type = (head.get("type") or ("PO" if po else "NONE")).upper().replace("-", "_").replace(" ", "_")
+        if inv_type not in ("PO", "NON_PO", "NONE"):
+            errs.append(f"Row {row}: type must be PO, NON_PO or NONE")
+        markup = _num(head["markup"], "markup %", errs, row) if head.get("markup") else 10.0
+        vat_sub = (head.get("vatsub") or "N").strip().upper() in ("Y", "YES", "TRUE", "1")
+        splits = _splits(head["split"], errs, row) if head.get("split") else []
+        if splits and abs(sum(s["percent"] for s in splits) - 100) > 0.001:
+            errs.append(f"Row {row}: split percentages must add up to 100")
+
+        items = []
+        for i, line in enumerate(lines, start=1):
+            if not line.get("line"):
+                errs.append(f"Row {line['_row']}: line description is required")
+            qty = _num(line.get("qty") or "0", "qty", errs, line["_row"])
+            rate = _num(line.get("rate") or "0", "rate", errs, line["_row"])
+            if qty == 0 or rate == 0:
+                errs.append(f"Row {line['_row']}: qty and rate are required and cannot be 0")
+            items.append({"serialNo": i, "description": line.get("line", ""), "qty": qty or 0, "rate": rate or 0})
+            for field in ("client", "date", "currency", "po", "split"):
+                if line.get(field) and head.get(field) and line[field].upper() != head[field].upper():
+                    errs.append(f"Row {line['_row']}: {field} differs from row {row} of the same invoice group")
+
+        if errs:
+            errors += errs
+            continue
+
+        count = max(1, len(splits))
+        number = head.get("number")
+        if number:
+            nums = [number] if count == 1 else [
+                f"{number[:-2]}{int(number[-2:]) + i:02d}" if number[-2:].isdigit() else None for i in range(count)
+            ]
+            if None in nums:
+                errors.append(f"Row {row}: a split invoice number must end in 2 digits")
+                continue
+            clash = [n for n in nums if numbers.taken(n)]
+            if clash:
+                errors.append(f"Row {row}: invoice number {', '.join(clash)} already exists")
+                continue
+            for n in nums:
+                numbers.add(n)
+        else:
+            number = numbers.reserve(_prefix(client.code, d), count)
+
+        body = {
+            "invoiceNumber": number,
+            "invoiceDate": d.isoformat(),
+            "invoiceType": inv_type,
+            "clientId": client.id,
+            "poNumber": po,
+            "nonPoRefNo": head.get("nonpo") or None,
+            "seNumber": head.get("se") or None,
+            "description": head.get("description") or None,
+            "rigWellName": head["rig"],
+            "period": head.get("period") or f"{MONTHS[d.month - 1]} {d.year}",
+            "contractNo": head.get("contract") or None,
+            "currency": currency,
+            "markupPercent": markup,
+            "applyVatOnSubtotal": vat_sub,
+            "lineItems": items,
+        }
+        if splits:
+            body["splits"] = splits
+
+        # Bank accounts must exist (client default for the currency, or any active one).
+        try:
+            for cur in [s["payableIn"] for s in splits] or [currency]:
+                banks.resolve_bank(client.id, cur, None)
+        except ApiError as exc:
+            errors.append(f"Row {row}: {exc.detail}")
+            continue
+
+        t = calc_invoice_totals(
+            [{"qty": i["qty"], "rate": i["rate"], "amount": i["qty"] * i["rate"]} for i in items],
+            Decimal(str(markup)),
+            vat_sub,
+        )
+        plans.append(
+            {
+                "group": key,
+                "row": row,
+                "body": body,
+                "clientCode": client.code,
+                "invoiceNumber": number,
+                "invoiceCount": count,
+                "lines": len(items),
+                "currency": currency,
+                "split": head.get("split") or "",
+                "total": float(t["total"]),
+            }
+        )
+    return plans, errors
+
+
+@api_view(["POST"])
+def bulk_create(request):
+    upload = request.FILES.get("file")
+    if not upload:
+        raise ApiError("Attach the filled template as 'file'", 400)
+    rows = _read_rows(upload)
+    plans, errors = _build(rows)
+    preview = [{k: v for k, v in p.items() if k != "body"} for p in plans]
+    dry_run = request.query_params.get("dryRun") in ("1", "true", "yes")
+    if errors or dry_run:
+        return Response(
+            {"created": 0, "invoices": preview, "errors": errors, "ok": not errors},
+            status=400 if errors and not dry_run else 200,
+        )
+
+    created = []
+    with transaction.atomic():
+        for p in plans:
+            created += create_invoices(parse(InvoiceBody, p["body"]), request.user)
+    return Response(
+        {
+            "created": len(created),
+            "invoices": preview,
+            "errors": [],
+            "ok": True,
+            "ids": [i.id for i in created],
+            "rows": [serialize_invoice(i) for i in created],
+        },
+        status=201,
+    )
