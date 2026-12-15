@@ -1,5 +1,4 @@
 """NEW: SAP ByD sales-order upload files (settings, preview, batches, results)."""
-from datetime import date
 
 from django.http import HttpResponse, HttpResponseRedirect
 from django.utils import timezone
@@ -21,6 +20,7 @@ GLOBAL_FIELDS = {
     "shipFrom": "ship_from",
     "itemType": "item_type",
     "locationSalesUnit": "location_sales_unit",
+    "rigRateSalesUnit": "rig_rate_sales_unit",
     "cateringProductUsd": "catering_product_usd",
     "cateringProductNgn": "catering_product_ngn",
     "rigRateProductUsd": "rig_rate_product_usd",
@@ -33,6 +33,7 @@ CLIENT_FIELDS = {
     "markupProduct": "markup_product",
     "noMarkupProduct": "no_markup_product",
     "locationSalesUnit": "location_sales_unit",
+    "rigRateSalesUnit": "rig_rate_sales_unit",
     "cateringProductUsd": "catering_product_usd",
     "cateringProductNgn": "catering_product_ngn",
     "rigRateProductUsd": "rig_rate_product_usd",
@@ -101,8 +102,9 @@ class BatchBody(serializers.Serializer):
     postingDate = serializers.DateField(required=False, allow_null=True)
 
 
-def _posting_date(body) -> date:
-    return body.get("postingDate") or timezone.localdate()
+def _posting_date(body):
+    """None = automatic per invoice: invoice date, or month-end if that month is over."""
+    return body.get("postingDate") or None
 
 
 @api_view(["POST"])
@@ -111,7 +113,8 @@ def preview(request):
     body = parse(BatchBody, request.data)
     planned = service.plan(body["items"], _posting_date(body))
     return Response(
-        {"postingDate": _posting_date(body).isoformat(), "files": [p.as_json() for p in planned],
+        {"postingDate": _posting_date(body).isoformat() if _posting_date(body) else "auto",
+         "files": [p.as_json() for p in planned],
          "ready": all(not p.problems for p in planned)}
     )
 
@@ -223,3 +226,122 @@ def send_direct(request):
     except direct.SapError as exc:
         raise ApiError(str(exc), 400)
     return Response({"results": results, "posted": sum(r["status"] == "POSTED" for r in results)})
+
+
+# ---------------------------------------------------------------- catalog: sales units + products
+
+
+def _unit_json(u):
+    return {"id": u.id, "code": u.code, "name": u.name, "active": u.active}
+
+
+def _product_json(p):
+    return {
+        "id": p.id,
+        "code": p.code,
+        "name": p.name,
+        "salesUnitId": p.sales_unit_id,
+        "salesUnitCode": p.sales_unit.code,
+        "salesUnitName": p.sales_unit.name,
+        "categories": p.categories or [],
+        "active": p.active,
+    }
+
+
+class UnitBody(serializers.Serializer):
+    code = serializers.CharField(max_length=20)
+    name = serializers.CharField(max_length=100)
+    active = serializers.BooleanField(required=False, default=True)
+
+
+class ProductBody(serializers.Serializer):
+    code = serializers.CharField(max_length=20)
+    name = serializers.CharField(max_length=150)
+    salesUnitId = serializers.IntegerField()
+    categories = serializers.ListField(child=serializers.CharField(), allow_empty=False)
+    active = serializers.BooleanField(required=False, default=True)
+
+
+@api_view(["GET"])
+def catalog(request):
+    """Sales units, products and categories in one call (for the pickers)."""
+    from api.models import SAP_CATEGORIES, SapProduct, SapSalesUnit
+
+    return Response(
+        {
+            "categories": [{"code": k, "name": v} for k, v in SAP_CATEGORIES.items()],
+            "salesUnits": [_unit_json(u) for u in SapSalesUnit.objects.order_by("code")],
+            "products": [_product_json(p) for p in SapProduct.objects.select_related("sales_unit").order_by("code")],
+        }
+    )
+
+
+def _save_unit(obj, b):
+    from api.models import SapSalesUnit
+
+    code = b["code"].strip().upper()
+    if SapSalesUnit.objects.filter(code=code).exclude(id=getattr(obj, "id", None)).exists():
+        raise ApiError(f"Sales unit {code} already exists", 400)
+    obj.code, obj.name, obj.active, obj.updated_at = code, b["name"].strip(), b["active"], timezone.now()
+    obj.save()
+    return obj
+
+
+@api_view(["POST"])
+def sales_units(request):
+    from api.models import SapSalesUnit
+
+    return Response(_unit_json(_save_unit(SapSalesUnit(), parse(UnitBody, request.data))), status=201)
+
+
+@api_view(["PUT", "DELETE"])
+def sales_unit_item(request, unit_id):
+    from api.models import SapSalesUnit
+
+    obj = SapSalesUnit.objects.filter(id=unit_id).first()
+    if not obj:
+        raise ApiError("Sales unit not found", 404)
+    if request.method == "DELETE":
+        if obj.products.exists():
+            raise ApiError("Products use this sales unit. Move or delete them first.", 400)
+        obj.delete()
+        return Response(status=204)
+    return Response(_unit_json(_save_unit(obj, parse(UnitBody, request.data))))
+
+
+def _save_product(obj, b):
+    from api.models import SAP_CATEGORIES, SapProduct, SapSalesUnit
+
+    code = b["code"].strip()
+    if SapProduct.objects.filter(code=code).exclude(id=getattr(obj, "id", None)).exists():
+        raise ApiError(f"Product {code} already exists", 400)
+    unit = SapSalesUnit.objects.filter(id=b["salesUnitId"]).first()
+    if not unit:
+        raise ApiError("Pick a sales unit", 400)
+    bad = [c for c in b["categories"] if c not in SAP_CATEGORIES]
+    if bad:
+        raise ApiError(f"Unknown category: {', '.join(bad)}", 400)
+    obj.code, obj.name, obj.sales_unit = code, b["name"].strip(), unit
+    obj.categories, obj.active, obj.updated_at = list(dict.fromkeys(b["categories"])), b["active"], timezone.now()
+    obj.save()
+    return obj
+
+
+@api_view(["POST"])
+def products(request):
+    from api.models import SapProduct
+
+    return Response(_product_json(_save_product(SapProduct(), parse(ProductBody, request.data))), status=201)
+
+
+@api_view(["PUT", "DELETE"])
+def product_item(request, product_id):
+    from api.models import SapProduct
+
+    obj = SapProduct.objects.select_related("sales_unit").filter(id=product_id).first()
+    if not obj:
+        raise ApiError("Product not found", 404)
+    if request.method == "DELETE":
+        obj.delete()
+        return Response(status=204)
+    return Response(_product_json(_save_product(obj, parse(ProductBody, request.data))))

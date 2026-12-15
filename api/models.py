@@ -725,7 +725,8 @@ class SapSettings(models.Model):
     id = models.AutoField(primary_key=True)
     ship_from = models.CharField(max_length=20, default="UN1000")
     item_type = models.CharField(max_length=60, default="Service - fixed price (project)")
-    location_sales_unit = models.CharField(max_length=20, default="U2000")
+    location_sales_unit = models.CharField(max_length=20, default="U2000")  # catering
+    rig_rate_sales_unit = models.CharField(max_length=20, default="U1110")  # drilling; migration 0010
     catering_product_usd = models.CharField(max_length=20, default="6003", blank=True)
     catering_product_ngn = models.CharField(max_length=20, default="6005", blank=True)
     rig_rate_product_usd = models.CharField(max_length=20, default="6001", blank=True)
@@ -734,6 +735,47 @@ class SapSettings(models.Model):
 
     class Meta:
         db_table = "sap_settings"
+
+
+SAP_CATEGORIES = {
+    "RIG_RATE": "Rig rate",
+    "CATERING": "Catering",
+    "REIMBURSABLE": "Reimbursable",
+    "MARKUP": "Markup",
+    "SERVICE": "Service (direct)",
+}
+
+
+class SapSalesUnit(models.Model):
+    """SAP 'Sales Unit' (the project type): U1110 Drilling, U1120 Well Services Operations, U2000 Catering."""
+
+    id = models.AutoField(primary_key=True)
+    code = models.CharField(max_length=20, unique=True)
+    name = models.CharField(max_length=100)
+    active = models.BooleanField(default=True)
+    updated_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        db_table = "sap_sales_units"
+
+
+class SapProduct(models.Model):
+    """
+    An SAP product ID, the sales unit it belongs to, and its categories
+    (Rig rate, Catering, Reimbursable, Markup, Service). A sales order takes
+    its sales unit from its products, so there is nothing else to type.
+    """
+
+    id = models.AutoField(primary_key=True)
+    code = models.CharField(max_length=20, unique=True)
+    name = models.CharField(max_length=150)
+    sales_unit = models.ForeignKey(SapSalesUnit, on_delete=models.PROTECT, related_name="products")
+    categories = models.JSONField(default=list)
+    active = models.BooleanField(default=True)
+    updated_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        db_table = "sap_products"
 
 
 class SapClientConfig(models.Model):
@@ -751,7 +793,8 @@ class SapClientConfig(models.Model):
     main_product = models.CharField(max_length=20, blank=True, default="")
     markup_product = models.CharField(max_length=20, blank=True, default="")
     no_markup_product = models.CharField(max_length=20, blank=True, default="")
-    location_sales_unit = models.CharField(max_length=20, blank=True, default="")
+    location_sales_unit = models.CharField(max_length=20, blank=True, default="")  # catering
+    rig_rate_sales_unit = models.CharField(max_length=20, blank=True, default="")  # migration 0010
     catering_product_usd = models.CharField(max_length=20, blank=True, default="")
     catering_product_ngn = models.CharField(max_length=20, blank=True, default="")
     rig_rate_product_usd = models.CharField(max_length=20, blank=True, default="")

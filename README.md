@@ -48,6 +48,21 @@ working. It uses the database copied to RDS and the files copied to S3.
   together, one PDF each. Subject placeholders for any client format:
   `{{invoiceNumbers}}`, `{{amounts}}` (USD90,318.80, NGN31,311,622.10),
   `{{amountsSpaced}}`, `{{invoiceList}}`.
+- **SAP catalog** (Settings -> SAP): sales units (the project type: U1110
+  Drilling, U1120 Well Services Operations, U2000 Catering) and products,
+  each linked to a sales unit and grouped by category (Rig rate, Catering,
+  Reimbursable, Markup, Service). Client SAP settings are picked from these
+  lists; a sales order takes its sales unit from its product.
+- **SAP numbers filled in automatically** (from the real upload batches):
+  account per client; sales unit U1110 drilling (BORR, SNEPCO, Renaissance),
+  U1120 well services (HELIX), U2000 catering. Normal invoices: markup ->
+  reimbursement + markup products (BORR 6066+6067, HELIX 6060+6073,
+  Renaissance 6059+6068); "Reimbursement for ..." without markup ->
+  reimbursement product; "Markup on ..." -> markup product; anything else ->
+  direct service product (BORR 6067, HELIX 6060). Location invoices:
+  catering 6003 USD / 6005 NGN (Renaissance 6004), rig rate SNEPCO 6001,
+  Renaissance 6002. Posting date: invoice date, or the last day of the
+  invoice's month if that month is over (override per batch if needed).
 - **Send to SAP directly** (Postings & Payments -> Send to SAP): creates the
   sales orders through SAP ByD's ManageSalesOrderIn web service with the
   same values as the upload file, saves the SAP sales order number and marks

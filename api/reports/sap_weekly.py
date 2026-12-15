@@ -12,7 +12,7 @@ from .common import send_email
 
 
 def run_weekly_sap(posting_date=None, recipients=None, user_id=None):
-    posting_date = posting_date or today()
+    run_date = today()  # posting dates are automatic per invoice unless posting_date is given
     pending = [
         {"documentType": r["documentType"], "id": r["id"]}
         for r in pending_postings(status="PENDING")
@@ -28,7 +28,8 @@ def run_weekly_sap(posting_date=None, recipients=None, user_id=None):
         return {"status": "NOTHING", "files": 0, "skipped": []}
 
     attachments, batch_id = [], None
-    lines = [f"Posting date: {posting_date:%d %b %Y}", ""]
+    lines = [f"Posting date: {posting_date:%d %b %Y}" if posting_date else
+             "Posting dates: invoice date, or month-end if the invoice's month is over", ""]
     if good:
         batch, data = create_batch(good, posting_date, user_id)
         batch_id = batch.id
@@ -43,7 +44,7 @@ def run_weekly_sap(posting_date=None, recipients=None, user_id=None):
     ok, err = send_email(
         document_type="SAP_BATCH",
         to=recipients,
-        subject=f"SAP upload batch {posting_date:%d %b %Y}" + (f" (#{batch_id})" if batch_id else " - nothing ready"),
+        subject=f"SAP upload batch {run_date:%d %b %Y}" + (f" (#{batch_id})" if batch_id else " - nothing ready"),
         body="\n".join(lines),
         attachments=attachments,
     )

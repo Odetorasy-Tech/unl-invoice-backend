@@ -14,6 +14,7 @@ Rules (taken from the upload files already in use):
 - Quantity 1, ship-from UN1000, item type "Service - fixed price (project)".
 - External reference = invoice number; file name = <invoice number>.xlsx.
 """
+import calendar
 import io
 import uuid
 import zipfile
@@ -31,6 +32,7 @@ from api.models import (
     Invoice,
     LocationInvoice,
     SapClientConfig,
+    SapProduct,
     SapSettings,
     SapUploadBatch,
     SapUploadItem,
@@ -82,41 +84,102 @@ def _pick(config_value, default_value):
     return (config_value or "").strip() or (default_value or "").strip()
 
 
-def _plan_invoice(inv: Invoice, client: Client, cfg, glob: SapSettings, posting_date: date) -> Planned:
+_UNITS: dict = {}
+
+
+def _load_units():
+    """product code -> sales unit code, from Settings -> SAP -> Products."""
+    _UNITS.clear()
+    _UNITS.update({p.code: p.sales_unit.code for p in SapProduct.objects.select_related("sales_unit")})
+
+
+def _unit_of(product_code: str) -> str:
+    return _UNITS.get((product_code or "").strip(), "")
+
+
+def auto_posting_date(invoice_date, today: date | None = None) -> date:
+    """
+    The invoice date; but if that month is already over, the last day of the
+    invoice's month (an October invoice posted in December -> 31 October).
+    """
+    today = today or datetime.now(LAGOS).date()
+    try:
+        d = date.fromisoformat(str(invoice_date)[:10])
+    except ValueError:
+        return today
+    if (today.year, today.month) > (d.year, d.month):
+        return date(d.year, d.month, calendar.monthrange(d.year, d.month)[1])
+    return d
+
+
+def _line_text(inv: Invoice) -> str:
+    first = ((inv.line_items or [{}])[0] or {}).get("description") or ""
+    return f"{first} {inv.description or ''}".strip().upper()
+
+
+def invoice_shape(inv: Invoice) -> str:
+    """
+    'with_markup'  - reimbursement + service charge on one invoice (markup > 0)
+    'markup_only'  - the markup invoice of a Reimbursable pair ("Markup on Reimbursement ...")
+    'reimbursement'- the reimbursement invoice of a pair, no markup ("Reimbursement for ...")
+    'service'      - a service we provide directly, no reimbursement, no markup
+    """
+    if (inv.markup_percent or 0) > 0:
+        return "with_markup"
+    text = _line_text(inv)
+    if text.startswith("MARKUP ON"):
+        return "markup_only"
+    if text.startswith("REIMBURSEMENT") or text.startswith("REIMBURSABLE"):
+        return "reimbursement"
+    return "service"
+
+
+def _plan_invoice(inv: Invoice, client: Client, cfg, glob: SapSettings, posting_date: date | None) -> Planned:
+    """
+    Normal invoices (BORR, HELIX, Renaissance ...). Products per client:
+      main = reimbursement (BORR 6066, HELIX 6060, Renaissance 6059)
+      markup = service charge (BORR 6067, HELIX 6073, Renaissance 6068)
+      no_markup = a service we provide directly (BORR 6067, HELIX 6060)
+    """
     problems = []
     if cfg is None or not cfg.account_id:
         problems.append(f"No SAP account ID for client {client.code}")
-    markup = inv.markup_percent or 0
+    shape = invoice_shape(inv)
+    products = []
     if cfg is not None:
-        if markup > 0:
-            products = [cfg.main_product, cfg.markup_product]
-            if not cfg.main_product or not cfg.markup_product:
-                problems.append(f"Set the main and markup SAP products for {client.code}")
+        main, markup, direct = cfg.main_product, cfg.markup_product, cfg.no_markup_product or cfg.main_product
+        if shape == "with_markup":
+            products = [main, markup]
+        elif shape == "markup_only":
+            products = [markup]
+        elif shape == "reimbursement":
+            products = [main]
         else:
-            products = [cfg.no_markup_product]
-            if not cfg.no_markup_product:
-                problems.append(f"Set the no-markup SAP product for {client.code}")
-        if not cfg.sales_unit:
-            problems.append(f"Set the SAP sales unit for {client.code}")
-    else:
-        products = []
-    first_line = ((inv.line_items or [{}])[0] or {}).get("description") or ""
-    description = (inv.description or first_line).strip()
+            products = [direct]
+        if not all(products):
+            problems.append(f"Set the SAP products for {client.code} (Settings -> SAP)")
+    # The sales unit comes from the product (U1110 drilling, U1120 well services, ...)
+    sales_unit = _unit_of(products[0]) if products and products[0] else ""
+    sales_unit = sales_unit or (cfg.sales_unit if cfg else "")
+    if cfg is not None and not sales_unit:
+        problems.append(f"Product {products[0] if products else ''} has no sales unit (Settings -> SAP -> Products)")
+    description = (inv.description or ((inv.line_items or [{}])[0] or {}).get("description") or "").strip()
     order = None
     if not problems:
         order = SalesOrder(
             account_id=cfg.account_id,
             description=description,
             external_reference=inv.invoice_number,
-            sales_unit=cfg.sales_unit,
-            posting_date=posting_date,
-            currency=inv.currency,
+            sales_unit=sales_unit,
+            posting_date=posting_date or auto_posting_date(inv.invoice_date),
+            currency=inv.split_currency if inv.is_split and inv.split_currency else inv.currency,
             items=[SoItem(p, 1, glob.ship_from, glob.item_type) for p in products],
         )
     return Planned(DOC_INVOICE, inv.id, inv.invoice_number, client.name, order, problems)
 
 
-def _plan_location(inv: LocationInvoice, client: Client, cfg, glob: SapSettings, posting_date: date) -> Planned:
+def _plan_location(inv: LocationInvoice, client: Client, cfg, glob: SapSettings, posting_date: date | None) -> Planned:
+    """Catering -> catering sales unit (U2000); rig rate -> rig rate sales unit (U1110, drilling)."""
     problems = []
     if cfg is None or not cfg.account_id:
         problems.append(f"No SAP account ID for client {client.code}")
@@ -126,7 +189,12 @@ def _plan_location(inv: LocationInvoice, client: Client, cfg, glob: SapSettings,
     product = _pick(getattr(cfg, field, "") if cfg else "", getattr(glob, field, ""))
     if not product:
         problems.append(f"Set the SAP product for {inv.kind.replace('_', ' ').lower()} invoices in {currency}")
-    sales_unit = _pick(cfg.location_sales_unit if cfg else "", glob.location_sales_unit)
+    sales_unit = _unit_of(product) if product else ""
+    if not sales_unit:  # product not in the catalog: fall back to the configured unit
+        if kind == "catering":
+            sales_unit = _pick(cfg.location_sales_unit if cfg else "", glob.location_sales_unit)
+        else:
+            sales_unit = _pick(cfg.rig_rate_sales_unit if cfg else "", glob.rig_rate_sales_unit)
     if inv.kind == "CATERING":
         description = f"PROVISION OF CATERING SERVICES FOR {inv.period}".upper()
     else:
@@ -138,16 +206,18 @@ def _plan_location(inv: LocationInvoice, client: Client, cfg, glob: SapSettings,
             description=description,
             external_reference=inv.invoice_number,
             sales_unit=sales_unit,
-            posting_date=posting_date,
+            posting_date=posting_date or auto_posting_date(inv.invoice_date),
             currency=currency,
             items=[SoItem(product, 1, glob.ship_from, glob.item_type)],
         )
     return Planned(DOC_LOCATION, inv.id, inv.invoice_number, client.name, order, problems)
 
 
-def plan(items, posting_date: date) -> list[Planned]:
+def plan(items, posting_date: date | None = None) -> list[Planned]:
+    """posting_date None = automatic per invoice (see auto_posting_date)."""
     """items: [{"documentType": "INVOICE"|"LOCATION_INVOICE", "id": int}]"""
     glob = sap_settings()
+    _load_units()
     inv_ids = [i["id"] for i in items if i["documentType"] == DOC_INVOICE]
     loc_ids = [i["id"] for i in items if i["documentType"] == DOC_LOCATION]
     invoices = {i.id: i for i in Invoice.objects.filter(id__in=inv_ids)}
@@ -182,6 +252,7 @@ def _safe(name):
 def create_batch(planned: list[Planned], posting_date: date, user_id=None):
     """Builds every file, zips them, stores the zip, records the batch. Returns (batch, zip_bytes)."""
     now = datetime.now(LAGOS).replace(tzinfo=None)
+    posting_date = posting_date or now.date()  # batch record only; each file has its own date
     buf = io.BytesIO()
     records = []
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:

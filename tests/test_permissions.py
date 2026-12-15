@@ -45,3 +45,5 @@ def test_rules():
     assert required_role("POST", "/api/approvals/3/approve") == "PREPARER"
     assert required_role("POST", "/api/approvals/send") == "PREPARER"
     assert required_role("POST", "/api/invoices/3/email/request-approval") == "PREPARER"
+    assert required_role("POST", "/api/sap/products") == "ADMIN"
+    assert required_role("DELETE", "/api/sap/sales-units/2") == "ADMIN"

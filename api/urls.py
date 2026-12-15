@@ -145,6 +145,11 @@ urlpatterns = [
     path("sap/batches/<int:batch_id>/download", sap.batch_download),
     path("sap/results", sap.import_results),
     path("sap/connection", sap.connection),
+    path("sap/catalog", sap.catalog),
+    path("sap/sales-units", sap.sales_units),
+    path("sap/sales-units/<int:unit_id>", sap.sales_unit_item),
+    path("sap/products", sap.products),
+    path("sap/products/<int:product_id>", sap.product_item),
     path("sap/direct", sap.send_direct),
     # ---- storage
     path("storage/uploads/request-url", storage.request_upload_url),
