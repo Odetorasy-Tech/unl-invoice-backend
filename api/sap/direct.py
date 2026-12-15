@@ -4,8 +4,8 @@ MaintainBundle operation) instead of the Excel add-in upload.
 
 Same values as the upload file (api/sap/upload_file.py): account, sales
 unit, description, external reference (invoice number), posting date,
-currency, gross flag, and per item product, quantity, ship-from and item
-type. Field names and order follow the add-in's own schema
+currency, gross flag, and per item product, quantity, ship-from, item type,
+net price and project task; optionally the invoice PDF as an attachment. Field names and order follow the add-in's own schema
 (so_template.xlsx -> xl/xmlMaps.xml, ManageSalesOrderIn).
 
 Login: the SAP user saved in Settings -> SAP (a person's own SAP login, or
@@ -26,7 +26,7 @@ from api.models import Invoice, LocationInvoice, SapConnection
 from .upload_file import SalesOrder
 
 PURPOSE = "sap-password"
-TIMEOUT = 25
+TIMEOUT = 22  # under the 26 s Netlify proxy limit (one order per request)
 SOAP_NS = "http://schemas.xmlsoap.org/soap/envelope/"
 
 # "ITEM TYPE" names in the upload template -> SAP codes (template code list)
@@ -156,7 +156,41 @@ def _el(name, value, attrs=""):
     return f"<{name}{attrs}>{escape(str(value))}</{name}>" if value not in (None, "") else ""
 
 
-def build_request(so: SalesOrder, conn: SapConnection) -> bytes:
+CHECK_ELEMENT = "SalesOrderRequestBundleCheckMaintainQuery_sync"
+ATTACHMENT_TYPE = "10001"  # SAP document type "Standard Attachment"
+
+
+def _price(amount, currency):
+    """The line's net price: rate for 1 unit (quantity is always 1)."""
+    return (
+        '<PriceAndTaxCalculationItem actionCode="01"><ItemMainPrice actionCode="01"><Rate>'
+        + _el("DecimalValue", f"{amount:.2f}")
+        + _el("CurrencyCode", currency)
+        + _el("BaseDecimalValue", 1)
+        + "</Rate></ItemMainPrice></PriceAndTaxCalculationItem>"
+    )
+
+
+def _attachments(files):
+    docs = []
+    for filename, data in files:
+        docs.append(
+            '<Document ActionCode="01">'
+            + _el("VisibleIndicator", "true")
+            + _el("CategoryCode", "2")
+            + _el("TypeCode", ATTACHMENT_TYPE)
+            + _el("MIMECode", "application/pdf")
+            + _el("Name", filename)
+            + '<FileContent ActionCode="01">'
+            + f"<BinaryObject mimeCode=\"application/pdf\" fileName={quoteattr(filename)}>"
+            + base64.b64encode(data).decode()
+            + "</BinaryObject></FileContent></Document>"
+        )
+    return f'<AttachmentFolder ActionCode="01">{"".join(docs)}</AttachmentFolder>' if docs else ""
+
+
+def build_request(so: SalesOrder, conn: SapConnection, check: bool = False) -> bytes:
+    """Element order follows ManageSalesOrderIn (managesalesorderin5)."""
     items = []
     for i, it in enumerate(so.items, start=1):
         code = ITEM_TYPE_CODES.get(it.item_type, it.item_type)
@@ -166,8 +200,17 @@ def build_request(so: SalesOrder, conn: SapConnection) -> bytes:
             + _el("ProcessingTypeCode", code)
             + f'<ItemProduct actionCode="01">{_el("ProductInternalID", it.product_id)}</ItemProduct>'
             + f'<ItemScheduleLine actionCode="01">{_el("Quantity", it.quantity)}</ItemScheduleLine>'
-            + (f'<ShipFromItemLocation actionCode="01">{_el("LocationID", it.ship_from)}</ShipFromItemLocation>'
-               if it.ship_from else "")
+            # ship-from (UN1000) the way the SAP Excel add-in sends it: no actionCode. With
+            # actionCode="01" SAP answers "Change of location with role Ship From Location not permitted".
+            + (f"<ShipFromItemLocation>{_el('LocationID', it.ship_from)}</ShipFromItemLocation>" if it.ship_from else "")
+            + (
+                '<ItemAccountingCodingBlockDistribution actionCode="01">'
+                '<AccountingCodingBlockAssignment actionCode="01">'
+                f"<ProjectTaskKey>{_el('TaskID', it.project_task)}</ProjectTaskKey>"
+                "</AccountingCodingBlockAssignment></ItemAccountingCodingBlockDistribution>"
+                if it.project_task else ""
+            )
+            + (_price(it.amount, so.currency) if it.amount is not None else "")
             + "</Item>"
         )
     order = (
@@ -182,13 +225,15 @@ def build_request(so: SalesOrder, conn: SapConnection) -> bytes:
         + _el("GrossAmountIndicator", "true" if so.gross else "false")
         + "</PricingTerms>"
         + "".join(items)
+        + _attachments(so.attachments)
         + "</SalesOrder>"
     )
+    element = CHECK_ELEMENT if check else conn.request_element
     xml = (
         '<?xml version="1.0" encoding="UTF-8"?>'
         f'<soapenv:Envelope xmlns:soapenv="{SOAP_NS}" xmlns:n0={quoteattr(conn.request_namespace)}>'
         "<soapenv:Header/><soapenv:Body>"
-        f"<n0:{conn.request_element}><BasicMessageHeader/>{order}</n0:{conn.request_element}>"
+        f"<n0:{element}><BasicMessageHeader/>{order}</n0:{element}>"
         "</soapenv:Body></soapenv:Envelope>"
     )
     return xml.encode("utf-8")
@@ -235,16 +280,43 @@ def parse_response(status: int, body: bytes) -> dict:
     return {"salesOrderId": so_id, "errors": errors, "warnings": warnings}
 
 
-def send_order(so: SalesOrder, conn: SapConnection) -> dict:
+def _check_action(conn: SapConnection) -> str:
+    action = conn.soap_action or "http://sap.com/xi/A1S/Global/ManageSalesOrderIn/MaintainBundleRequest"
+    return action.replace("/MaintainBundleRequest", "/CheckMaintainBundleRequest")
+
+
+def send_order(so: SalesOrder, conn: SapConnection, check: bool = False) -> dict:
+    """check=True: SAP validates the order and saves nothing (CheckMaintainBundle)."""
     password = crypto.decrypt(conn.password_enc, PURPOSE)
-    headers = {"Content-Type": "text/xml; charset=utf-8", "SOAPAction": f'"{conn.soap_action}"',
+    action = _check_action(conn) if check else conn.soap_action
+    headers = {"Content-Type": "text/xml; charset=utf-8", "SOAPAction": f'"{action}"',
                **_auth_header(conn.username, password)}
-    status, body = _request(conn.endpoint_url, build_request(so, conn), headers, method="POST")
+    status, body = _request(conn.endpoint_url, build_request(so, conn, check), headers, method="POST")
     return parse_response(status, body)
 
 
-def send(planned_list) -> list:
-    """Sends each planned order. Successful ones get the SO number and are marked posted."""
+MAX_ATTACHMENT_BYTES = 8 * 1024 * 1024
+
+
+def _attach(p, user) -> str:
+    """Adds the invoice PDF package to the order. Returns a warning, or ''."""
+    from api.lib import document_email as de
+
+    try:
+        filename, pdf = de.package_for(p.document_type, p.document_id, user)
+    except Exception as exc:  # noqa: BLE001
+        return f"PDF not attached: {exc}"
+    if len(pdf) > MAX_ATTACHMENT_BYTES:
+        return f"PDF not attached: {len(pdf) / 1024 / 1024:.1f} MB is over the 8 MB limit"
+    p.order.attachments = [(filename, pdf)]
+    return ""
+
+
+def send(planned_list, check: bool = False, attach: bool = False, user=None) -> list:
+    """
+    Sends each planned order. Successful ones get the SO number and are marked posted.
+    check=True: SAP only checks each order (nothing is saved, nothing is marked).
+    """
     conn = connection()
     if not conn:
         raise SapError("SAP is not connected. Settings -> SAP -> Connect SAP")
@@ -259,14 +331,22 @@ def send(planned_list) -> list:
         if existing:  # never create a second sales order for the same invoice
             results.append({**base, "status": "SKIPPED", "message": f"Already in SAP as sales order {existing}"})
             continue
+        note = _attach(p, user) if attach else ""
         try:
-            r = send_order(p.order, conn)
+            r = send_order(p.order, conn, check)
         except SapError as exc:
             conn.last_error = str(exc)[:1000]
             conn.save(update_fields=["last_error"])
             results.append({**base, "status": "FAILED", "message": str(exc)})
             if "login failed" in str(exc):
                 break  # don't lock the SAP user with repeated bad logins
+            continue
+        extra = [x for x in (note, *p.warnings) if x]
+        if check:
+            if r["errors"]:
+                results.append({**base, "status": "FAILED", "message": "; ".join(r["errors"])})
+            else:
+                results.append({**base, "status": "OK", "message": "; ".join([*r["warnings"], *extra])})
             continue
         if r["errors"] or not r["salesOrderId"]:
             results.append({**base, "status": "FAILED",
@@ -276,7 +356,7 @@ def send(planned_list) -> list:
             sap_sales_order_number=r["salesOrderId"], posted=True, updated_at=timezone.now()
         )
         results.append({**base, "status": "POSTED", "salesOrderId": r["salesOrderId"],
-                        "message": "; ".join(r["warnings"])})
+                        "message": "; ".join([*r["warnings"], *extra])})
     conn.last_used_at = timezone.now()
     if any(x["status"] == "POSTED" for x in results):
         conn.last_error = None

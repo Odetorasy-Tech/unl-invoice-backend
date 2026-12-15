@@ -34,7 +34,7 @@ RULES = [
     (WRITE, r"^clients/\d+/(default-bank-accounts|email-settings|sap|report-settings)$", "ADMIN"),
     (WRITE, r"^bank-accounts", "ADMIN"),
     (WRITE, r"^email/(settings|templates|test|microsoft)", "ADMIN"),
-    (WRITE, r"^sap/(settings|connection|sales-units|products)", "ADMIN"),
+    (WRITE, r"^sap/(settings|connection|sales-units|products|project-tasks)", "ADMIN"),
     (WRITE, r"^automation/settings$", "ADMIN"),
     (WRITE, r"^(locations|location-rates|location-catering-prices|location-payment-splits)", "APPROVER"),
     # money, posting, SAP, jobs

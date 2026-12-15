@@ -18,7 +18,7 @@ import calendar
 import io
 import uuid
 import zipfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime
 from decimal import Decimal
 from zoneinfo import ZoneInfo
@@ -35,10 +35,13 @@ from api.models import (
     LocationInvoice,
     SapClientConfig,
     SapProduct,
+    SapProjectTask,
     SapSettings,
     SapUploadBatch,
     SapUploadItem,
 )
+
+from api.lib.calc import round2
 
 from .upload_file import SalesOrder, SoItem, build_sales_order_file, read_sales_order_file, read_sales_order_list
 
@@ -54,6 +57,7 @@ class Planned:
     client_name: str
     order: SalesOrder | None
     problems: list
+    warnings: list = field(default_factory=list)
 
     def as_json(self):
         o = self.order
@@ -63,6 +67,7 @@ class Planned:
             "invoiceNumber": self.invoice_number,
             "clientName": self.client_name,
             "problems": self.problems,
+            "warnings": self.warnings,
             "salesOrder": None
             if o is None
             else {
@@ -72,7 +77,16 @@ class Planned:
                 "externalReference": o.external_reference,
                 "currency": o.currency,
                 "postingDate": o.posting_date.isoformat(),
-                "items": [{"productId": i.product_id, "quantity": i.quantity} for i in o.items],
+                "items": [
+                    {
+                        "productId": i.product_id,
+                        "quantity": i.quantity,
+                        "itemType": i.item_type,
+                        "amount": float(i.amount) if i.amount is not None else None,
+                        "projectTask": i.project_task,
+                    }
+                    for i in o.items
+                ],
             },
         }
 
@@ -136,7 +150,49 @@ def invoice_shape(inv: Invoice) -> str:
     return "service"
 
 
-def _plan_invoice(inv: Invoice, client: Client, cfg, glob: SapSettings, posting_date: date | None) -> Planned:
+def invoice_line_amounts(inv: Invoice, shape: str) -> list:
+    """
+    Net (before VAT) price of each sales order line, in the order's currency.
+    with_markup: [reimbursement, markup]; anything else: [the whole net amount].
+    A split invoice carries its share (split %) and the lines add up to its split amount.
+    """
+    factor = (Decimal(str(inv.split_percent)) / 100) if inv.is_split and inv.split_percent else Decimal(1)
+    if shape == "with_markup":
+        amounts = [round2(Decimal(str(inv.sub_total_a)) * factor), round2(Decimal(str(inv.service_charge)) * factor)]
+    else:
+        amounts = [round2(Decimal(str(inv.sub_total_b)) * factor)]
+    if inv.is_split and inv.split_amount is not None:
+        target = round2(inv.split_amount)
+        amounts[-1] = round2(amounts[-1] + (target - sum(amounts)))
+    return amounts
+
+
+_TASKS: set = set()
+
+
+def _load_tasks():
+    _TASKS.clear()
+    _TASKS.update(SapProjectTask.objects.filter(active=True).values_list("code", flat=True))
+
+
+def _apply_tasks(order: SalesOrder, cfg, chosen, warnings: list, problems: list):
+    """
+    Each line gets the task set for its product in the client's SAP settings,
+    unless the person picked another one on the confirm screen (chosen = list per line).
+    """
+    mapping = (cfg.project_tasks or {}) if cfg is not None else {}
+    for n, item in enumerate(order.items):
+        task = mapping.get(item.product_id, "")
+        if chosen is not None and n < len(chosen):
+            task = (chosen[n] or "").strip()
+        if task and task not in _TASKS:
+            problems.append(f"Line {n + 1}: project task {task} is not in Settings -> SAP -> Project tasks")
+        item.project_task = task
+        if not task:
+            warnings.append(f"Line {n + 1} ({item.product_id}): no project task")
+
+
+def _plan_invoice(inv: Invoice, client: Client, cfg, glob: SapSettings, posting_date: date | None, chosen=None) -> Planned:
     """
     Normal invoices (BORR, HELIX, Renaissance ...). Products per client:
       main = reimbursement (BORR 6066, HELIX 6060, Renaissance 6059)
@@ -175,12 +231,22 @@ def _plan_invoice(inv: Invoice, client: Client, cfg, glob: SapSettings, posting_
             sales_unit=sales_unit,
             posting_date=posting_date or auto_posting_date(inv.invoice_date),
             currency=inv.split_currency if inv.is_split and inv.split_currency else inv.currency,
-            items=[SoItem(p, 1, glob.ship_from, glob.item_type) for p in products],
+            items=[
+                SoItem(p, 1, glob.ship_from, glob.item_type, amount=a)
+                for p, a in zip(products, invoice_line_amounts(inv, shape), strict=True)
+            ],
         )
-    return Planned(DOC_INVOICE, inv.id, inv.invoice_number, client.name, order, problems)
+    warnings = []
+    if order is not None:
+        _apply_tasks(order, cfg, chosen, warnings, problems)
+        if problems:
+            order = None
+    return Planned(DOC_INVOICE, inv.id, inv.invoice_number, client.name, order, problems, warnings)
 
 
-def _plan_location(inv: LocationInvoice, client: Client, cfg, glob: SapSettings, posting_date: date | None) -> Planned:
+def _plan_location(
+    inv: LocationInvoice, client: Client, cfg, glob: SapSettings, posting_date: date | None, chosen=None
+) -> Planned:
     """Catering -> catering sales unit (U2000); rig rate -> rig rate sales unit (U1110, drilling)."""
     problems = []
     if cfg is None or not cfg.account_id:
@@ -210,16 +276,22 @@ def _plan_location(inv: LocationInvoice, client: Client, cfg, glob: SapSettings,
             sales_unit=sales_unit,
             posting_date=posting_date or auto_posting_date(inv.invoice_date),
             currency=currency,
-            items=[SoItem(product, 1, glob.ship_from, glob.item_type)],
+            items=[SoItem(product, 1, glob.ship_from, glob.item_type, amount=round2(inv.split_amount))],
         )
-    return Planned(DOC_LOCATION, inv.id, inv.invoice_number, client.name, order, problems)
+    warnings = []
+    if order is not None:
+        _apply_tasks(order, cfg, chosen, warnings, problems)
+        if problems:
+            order = None
+    return Planned(DOC_LOCATION, inv.id, inv.invoice_number, client.name, order, problems, warnings)
 
 
 def plan(items, posting_date: date | None = None) -> list[Planned]:
     """posting_date None = automatic per invoice (see auto_posting_date)."""
-    """items: [{"documentType": "INVOICE"|"LOCATION_INVOICE", "id": int}]"""
+    """items: [{"documentType": "INVOICE"|"LOCATION_INVOICE", "id": int, "projectTasks": [task per line] (optional)}]"""
     glob = sap_settings()
     _load_units()
+    _load_tasks()
     inv_ids = [i["id"] for i in items if i["documentType"] == DOC_INVOICE]
     loc_ids = [i["id"] for i in items if i["documentType"] == DOC_LOCATION]
     invoices = {i.id: i for i in Invoice.objects.filter(id__in=inv_ids)}
@@ -235,13 +307,15 @@ def plan(items, posting_date: date | None = None) -> list[Planned]:
             if not inv:
                 out.append(Planned(DOC_INVOICE, it["id"], "?", "", None, ["Invoice not found"]))
                 continue
-            out.append(_plan_invoice(inv, clients[inv.client_id], configs.get(inv.client_id), glob, posting_date))
+            out.append(_plan_invoice(inv, clients[inv.client_id], configs.get(inv.client_id), glob, posting_date,
+                                     it.get("projectTasks")))
         else:
             inv = locs.get(it["id"])
             if not inv:
                 out.append(Planned(DOC_LOCATION, it["id"], "?", "", None, ["Location invoice not found"]))
                 continue
-            out.append(_plan_location(inv, clients[inv.client_id], configs.get(inv.client_id), glob, posting_date))
+            out.append(_plan_location(inv, clients[inv.client_id], configs.get(inv.client_id), glob, posting_date,
+                                      it.get("projectTasks")))
     return out
 
 

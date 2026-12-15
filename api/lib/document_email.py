@@ -346,6 +346,31 @@ def preview(bundle: Bundle, mode: str) -> dict:
     }
 
 
+def build_item_package(item: Item):
+    """The document PDF with its supporting files appended. Returns (pdf_bytes, warnings)."""
+    files = []
+    for filename, content_type, object_path in item.supporting:
+        try:
+            files.append((filename, content_type, storage.read_bytes(storage.private_key(object_path))))
+        except Exception:  # noqa: BLE001
+            files.append((filename, content_type, None))
+    return package.build_package(item.render(), files)
+
+
+def package_for(document_type: str, document_id: int, user=None):
+    """(filename, pdf_bytes) of one invoice's package, the same file the client gets by email."""
+    if document_type == "INVOICE":
+        bundle = invoice_bundle(int(document_id), user)
+    else:
+        inv = LocationInvoice.objects.filter(id=document_id).only("split_batch_id").first()
+        if not inv:
+            raise ApiError("Location invoice not found", 404)
+        bundle = location_batch_bundle(inv.split_batch_id, user)
+    item = bundle.items[bundle.ids.index(int(document_id))]
+    pdf, _ = build_item_package(item)
+    return item.filename, pdf
+
+
 def send(bundle: Bundle, user, *, mode, to, cc, user_ids, subject, body, mark_as_sent, reply_to=None, html=None):
     extra = [u.email for u in AppUser.objects.filter(id__in=user_ids or [])]
     to = clean_emails(list(to or []) + extra)
@@ -357,13 +382,7 @@ def send(bundle: Bundle, user, *, mode, to, cc, user_ids, subject, body, mark_as
 
     attachments, warnings = [], []
     for item in bundle.items:
-        files = []
-        for filename, content_type, object_path in item.supporting:
-            try:
-                files.append((filename, content_type, storage.read_bytes(storage.private_key(object_path))))
-            except Exception:  # noqa: BLE001
-                files.append((filename, content_type, None))
-        pdf, w = package.build_package(item.render(), files)
+        pdf, w = build_item_package(item)
         warnings += w
         attachments.append((item.filename, "application/pdf", pdf))
 

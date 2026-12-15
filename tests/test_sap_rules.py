@@ -33,3 +33,21 @@ def test_rules():
     assert shape(inv(markup_percent=0, line_items=[{"description": "Markup on Reimbursement for X"}], description=None)) == "markup_only"
     assert shape(inv(markup_percent=0, line_items=[{"description": "Reimbursement for Forklift"}], description=None)) == "reimbursement"
     assert shape(inv(markup_percent=0, line_items=[{"description": "MONTHLY OFFICE & YARD CHARGE BACK"}], description=None)) == "service"
+
+
+def test_line_amounts():
+    from decimal import ROUND_HALF_UP, Decimal
+
+    ns = _load()
+    ns["round2"] = lambda v: Decimal(str(v)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    amounts = ns["invoice_line_amounts"]
+    inv = types.SimpleNamespace
+    plain = inv(is_split=False, split_percent=None, split_amount=None,
+                sub_total_a=Decimal("1000"), service_charge=Decimal("100"), sub_total_b=Decimal("1100"))
+    assert amounts(plain, "with_markup") == [Decimal("1000.00"), Decimal("100.00")]
+    assert amounts(plain, "service") == [Decimal("1100.00")]
+    # 40% split: lines add up to the split amount exactly
+    split = inv(is_split=True, split_percent=Decimal("40"), split_amount=Decimal("440.01"),
+                sub_total_a=Decimal("1000.03"), service_charge=Decimal("100"), sub_total_b=Decimal("1100.03"))
+    lines = amounts(split, "with_markup")
+    assert lines[0] == Decimal("400.01") and sum(lines) == Decimal("440.01")

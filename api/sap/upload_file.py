@@ -26,7 +26,9 @@ class SoItem:
     product_id: str
     quantity: int = 1
     ship_from: str = "UN1000"
-    item_type: str = "Service - fixed price (project)"
+    item_type: str = "Service - fixed price without actuals"
+    amount: object = None  # Decimal net price of the line (direct sending only; the Excel template has no column)
+    project_task: str = ""  # SAP project task ID (direct sending only)
 
 
 @dataclass
@@ -39,6 +41,7 @@ class SalesOrder:
     currency: str
     items: list = field(default_factory=list)
     gross: bool = False
+    attachments: list = field(default_factory=list)  # [(filename, pdf_bytes)] - direct sending only
 
 
 def _excel_serial(dt: datetime) -> str:

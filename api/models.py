@@ -724,7 +724,7 @@ class SapSettings(models.Model):
 
     id = models.AutoField(primary_key=True)
     ship_from = models.CharField(max_length=20, default="UN1000")
-    item_type = models.CharField(max_length=60, default="Service - fixed price (project)")
+    item_type = models.CharField(max_length=60, default="Service - fixed price without actuals")  # migration 0012
     location_sales_unit = models.CharField(max_length=20, default="U2000")  # catering
     rig_rate_sales_unit = models.CharField(max_length=20, default="U1110")  # drilling; migration 0010
     catering_product_usd = models.CharField(max_length=20, default="6003", blank=True)
@@ -778,6 +778,19 @@ class SapProduct(models.Model):
         db_table = "sap_products"
 
 
+class SapProjectTask(models.Model):
+    """An SAP project task (e.g. UNL-SPDCDRILL-2020). Linked to sales order lines per client and product."""
+
+    id = models.AutoField(primary_key=True)
+    code = models.CharField(max_length=24, unique=True)  # SAP ProjectElementID: max 24
+    name = models.CharField(max_length=150)
+    active = models.BooleanField(default=True)
+    updated_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        db_table = "sap_project_tasks"
+
+
 class SapClientConfig(models.Model):
     """
     How a client's invoices go into SAP ByD.
@@ -799,6 +812,7 @@ class SapClientConfig(models.Model):
     catering_product_ngn = models.CharField(max_length=20, blank=True, default="")
     rig_rate_product_usd = models.CharField(max_length=20, blank=True, default="")
     rig_rate_product_ngn = models.CharField(max_length=20, blank=True, default="")
+    project_tasks = models.JSONField(default=dict, blank=True)  # product code -> project task code (0012)
     updated_at = models.DateTimeField(null=True, blank=True)
 
     class Meta:

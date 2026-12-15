@@ -34,7 +34,7 @@ def test_values_written_where_sap_reads_them():
     assert ws["I5"].value == "20261214103000.1234560"
     assert [ws[f"B{r}"].value for r in (16, 17)] == ["6066", "6067"]
     assert [ws[f"D{r}"].value for r in (16, 17)] == ["UN1000", "UN1000"]
-    assert ws["E17"].value == "Service - fixed price (project)"
+    assert ws["E17"].value == "Service - fixed price without actuals"
     assert ws["C16"].value == 1
 
 
