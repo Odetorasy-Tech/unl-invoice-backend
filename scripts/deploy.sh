@@ -5,6 +5,8 @@
 #   bash scripts/deploy.sh            build, push, migrate, roll out
 #   bash scripts/deploy.sh migrate    only run migrations (current :latest image)
 #   bash scripts/deploy.sh restart    restart the API tasks (e.g. after a secret change)
+#   bash scripts/deploy.sh manage compress_documents
+#                                     run a manage.py command once on AWS (output printed)
 #
 # Needs: docker, aws CLI, git. Runs from GitHub Actions (.github/workflows/deploy.yml)
 # or any machine with Docker and AWS credentials.
@@ -67,11 +69,33 @@ roll_service() {
   echo "Service is up."
 }
 
+run_manage() {
+  [ $# -gt 0 ] || { echo "Usage: $0 manage <command> [args]"; return 2; }
+  echo "== Running: python manage.py $*"
+  local td task exit_code overrides
+  td="$(aws ecs describe-services --region "$REGION" --cluster "$CLUSTER" --services "$SERVICE" \
+    --query 'services[0].taskDefinition' --output text)"
+  overrides="$(python3 -c 'import json,sys; print(json.dumps({"containerOverrides":[{"name":"api","command":["python","manage.py"]+sys.argv[1:]}]}))' "$@")"
+  task="$(aws ecs run-task --region "$REGION" --cluster "$CLUSTER" --task-definition "$td" \
+    --launch-type FARGATE --overrides "$overrides" \
+    --network-configuration "awsvpcConfiguration={subnets=[$SUBNETS],securityGroups=[$APP_SG],assignPublicIp=ENABLED}" \
+    --query 'tasks[0].taskArn' --output text)"
+  echo "Task: ${task##*/} (this can take a while for big jobs)"
+  aws ecs wait tasks-stopped --region "$REGION" --cluster "$CLUSTER" --tasks "$task" || \
+    echo "Still running after 10 minutes; it carries on. Check the logs: $LOG_GROUP, stream api/api/${task##*/}"
+  aws logs get-log-events --region "$REGION" --log-group-name "$LOG_GROUP" \
+    --log-stream-name "api/api/${task##*/}" --query 'events[].message' --output text 2>/dev/null | tr '\t' '\n' | tail -60 || true
+  exit_code="$(aws ecs describe-tasks --region "$REGION" --cluster "$CLUSTER" --tasks "$task" \
+    --query 'tasks[0].containers[0].exitCode' --output text)"
+  echo "Exit code: $exit_code"
+}
+
 case "$CMD" in
   migrate) run_migrations; exit ;;
+  manage) shift; run_manage "$@"; exit ;;
   restart) roll_service; exit ;;
   deploy) ;;
-  *) echo "Usage: $0 [deploy|migrate|restart]"; exit 2 ;;
+  *) echo "Usage: $0 [deploy|migrate|restart|manage <command>]"; exit 2 ;;
 esac
 
 cd "$HERE"

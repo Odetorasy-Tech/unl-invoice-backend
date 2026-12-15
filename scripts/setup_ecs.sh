@@ -135,6 +135,13 @@ fi
 PUBLIC_API_BASE_URL=""
 [ -n "$API_DOMAIN" ] && PUBLIC_API_BASE_URL="https://$API_DOMAIN"
 
+# Certificate and Turbify values: only sent when given, so a re-run without
+# them keeps what the stack already has (never silently drops HTTPS).
+KEEP_PARAMS=()
+[ -n "$CERTIFICATE_ARN" ] && KEEP_PARAMS+=("CertificateArn=$CERTIFICATE_ARN")
+[ -n "$EMAIL_HOST_USER" ] && KEEP_PARAMS+=("EmailHostUser=$EMAIL_HOST_USER")
+[ -n "$EMAIL_FROM" ] && KEEP_PARAMS+=("EmailFrom=$EMAIL_FROM")
+
 # Microsoft values: only sent when given, so a re-run without them keeps the old ones.
 MS_PARAMS=()
 [ -n "$MS_SMTP_USER" ] && MS_PARAMS+=("MsSmtpUser=$MS_SMTP_USER")
@@ -163,9 +170,7 @@ aws cloudformation deploy \
     FrontendUrl="$FRONTEND_URL" \
     CookieSameSite="${COOKIE_SAME_SITE:-lax}" \
     PublicApiBaseUrl="$PUBLIC_API_BASE_URL" \
-    CertificateArn="$CERTIFICATE_ARN" \
-    EmailHostUser="$EMAIL_HOST_USER" \
-    EmailFrom="$EMAIL_FROM" \
+    "${KEEP_PARAMS[@]}" \
     "${MS_PARAMS[@]}" \
     DesiredCount="$DESIRED"
 

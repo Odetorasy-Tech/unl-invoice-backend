@@ -135,6 +135,8 @@ urlpatterns = [
     path("sap/batches", sap.batches),
     path("sap/batches/<int:batch_id>/download", sap.batch_download),
     path("sap/results", sap.import_results),
+    path("sap/connection", sap.connection),
+    path("sap/direct", sap.send_direct),
     # ---- storage
     path("storage/uploads/request-url", storage.request_upload_url),
     re_path(r"^storage/public-objects/(?P<file_path>.+)$", storage.public_object),

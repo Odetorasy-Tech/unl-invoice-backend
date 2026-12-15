@@ -165,3 +165,61 @@ def import_results(request):
         raise ApiError("Attach the .xlsx files (or a .zip) returned by the SAP upload", 400)
     results = service.import_results([(f.name, f.read()) for f in files])
     return Response({"results": results, "posted": sum(1 for r in results if r["status"] == "posted")})
+
+
+# ---------------------------------------------------------------- direct to SAP (no Excel)
+
+
+def _connection_json():
+    from api.sap import direct
+
+    c = direct.connection()
+    return {
+        "connected": c is not None,
+        "endpointUrl": c.endpoint_url if c else None,
+        "username": c.username if c else None,
+        "connectedAt": c.connected_at.isoformat() if c else None,
+        "lastUsedAt": c.last_used_at.isoformat() if c and c.last_used_at else None,
+        "lastError": c.last_error if c else None,
+    }
+
+
+class ConnectBody(serializers.Serializer):
+    endpointUrl = serializers.CharField(max_length=1000)
+    username = serializers.CharField(max_length=200)
+    password = serializers.CharField(max_length=500, trim_whitespace=False)
+
+
+@api_view(["GET", "POST", "DELETE"])
+def connection(request):
+    """GET status, POST connect (checks the login with SAP), DELETE disconnect."""
+    from api.sap import direct
+
+    if request.method == "POST":
+        b = parse(ConnectBody, request.data)
+        try:
+            direct.connect(b["endpointUrl"], b["username"].strip(), b["password"], request.user.id)
+        except direct.SapError as exc:
+            raise ApiError(str(exc), 400)
+    elif request.method == "DELETE":
+        direct.disconnect()
+    return Response(_connection_json())
+
+
+MAX_DIRECT = 8  # keeps each request well inside the 26 s proxy limit
+
+
+@api_view(["POST"])
+def send_direct(request):
+    """Creates the sales orders in SAP now. Send at most 8 per call."""
+    from api.sap import direct
+
+    body = parse(BatchBody, request.data)
+    if len(body["items"]) > MAX_DIRECT:
+        raise ApiError(f"Send at most {MAX_DIRECT} invoices per request", 400)
+    planned = service.plan(body["items"], _posting_date(body))
+    try:
+        results = direct.send(planned)
+    except direct.SapError as exc:
+        raise ApiError(str(exc), 400)
+    return Response({"results": results, "posted": sum(r["status"] == "POSTED" for r in results)})

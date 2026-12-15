@@ -7,6 +7,9 @@ from rest_framework import serializers
 from rest_framework.decorators import api_view
 from rest_framework.response import Response
 
+from api.lib import doc_processing
+from api.lib.errors import ApiError
+from api.lib.pdf_optimize import NOT_ALLOWED, allowed
 from api.lib.rows import row
 from api.lib.validate import parse
 from api.models import DebitNoteDocument, InvoiceDocument, LocationInvoiceDocument
@@ -31,6 +34,8 @@ def make_views(model, parent_field):
             rows = model.objects.filter(**{parent_field: parent_id}).order_by("sort_order")
             return Response([row(d) for d in rows])
         body = parse(DocumentBody, request.data)
+        if not allowed(body["filename"], body["contentType"]):
+            raise ApiError(NOT_ALLOWED, 400)
         current = model.objects.filter(**{parent_field: parent_id}).aggregate(m=Max("sort_order"))["m"]
         doc = model.objects.create(
             **{parent_field: parent_id},
@@ -39,6 +44,7 @@ def make_views(model, parent_field):
             content_type=body["contentType"],
             sort_order=0 if current is None else current + 1,
         )
+        doc_processing.schedule(model, doc.id)  # shrink / turn into PDF in the background
         return Response(row(doc), status=201)
 
     @api_view(["PUT"])

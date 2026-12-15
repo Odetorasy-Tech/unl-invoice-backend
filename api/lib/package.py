@@ -46,10 +46,20 @@ def build_package(base_pdf: bytes, attachments):
         try:
             if (content_type or "").startswith("image/"):
                 data = image_page(data)
+            elif not data[:5].startswith(b"%PDF"):
+                # Office file not converted yet (upload a few seconds old): convert now.
+                from .pdf_optimize import to_small_pdf
+
+                converted = to_small_pdf(data, filename, content_type)
+                if converted is None:
+                    raise ValueError("not a PDF")
+                data = converted[0]
             writer.append(PdfReader(io.BytesIO(data)))
         except Exception:  # noqa: BLE001
             log.exception("Could not merge %s", filename)
             warnings.append(f"{filename} could not be merged")
     out = io.BytesIO()
     writer.write(out)
-    return out.getvalue(), warnings
+    from .pdf_optimize import optimize_pdf  # lossless; keeps emails small
+
+    return optimize_pdf(out.getvalue()), warnings

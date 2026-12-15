@@ -34,7 +34,7 @@ RULES = [
     (WRITE, r"^clients/\d+/(default-bank-accounts|email-settings|sap|report-settings)$", "ADMIN"),
     (WRITE, r"^bank-accounts", "ADMIN"),
     (WRITE, r"^email/(settings|templates|test|microsoft)", "ADMIN"),
-    (WRITE, r"^sap/settings$", "ADMIN"),
+    (WRITE, r"^sap/(settings|connection)$", "ADMIN"),
     (WRITE, r"^automation/settings$", "ADMIN"),
     (WRITE, r"^(locations|location-rates|location-catering-prices|location-payment-splits)", "APPROVER"),
     # money, posting, SAP, jobs
@@ -42,7 +42,7 @@ RULES = [
     (WRITE, r"/tracking$", "APPROVER"),
     (WRITE, r"^invoices/bulk-payment$", "APPROVER"),
     (WRITE, r"^tracking/", "APPROVER"),
-    (WRITE, r"^sap/(batches|results)", "APPROVER"),
+    (WRITE, r"^sap/(batches|results|direct)", "APPROVER"),
     (WRITE, r"^(reminders|automation|reports)/", "APPROVER"),
     ({"DELETE"}, r".*", "APPROVER"),
     # documents

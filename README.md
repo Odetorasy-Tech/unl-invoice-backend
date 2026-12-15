@@ -39,6 +39,20 @@ working. It uses the database copied to RDS and the files copied to S3.
   client code on each row, one row per line item, rows grouped into
   invoices. Blank invoice number = next number for that client and month.
   The upload is checked first; it creates all invoices or none.
+- **Send to SAP directly** (Postings & Payments -> Send to SAP): creates the
+  sales orders through SAP ByD's ManageSalesOrderIn web service with the
+  same values as the upload file, saves the SAP sales order number and marks
+  the invoice posted. Login saved once in Settings -> SAP (password
+  encrypted). An invoice that already has an SAP number is never sent twice.
+  The Excel batch stays available as a fallback.
+- **Smaller uploads.** Every supporting document is shrunk without quality
+  loss after upload (background thread): PDFs are repacked (max Flate,
+  object streams, duplicate images merged, thumbnails/editor data dropped,
+  lossless JPEG optimisation). Only PDFs, pictures and Word-type files (DOC, DOCX, ODT, RTF, TXT) are accepted; anything else is refused at upload. Images and Word files
+  are turned into PDF first (images keep their pixels; Office via
+  LibreOffice), the original upload stays in S3. Older uploads:
+  `bash scripts/deploy.sh manage compress_documents`. Email packages are
+  shrunk the same way before sending.
 - **Roles + audit log.** Each user is VIEWER, PREPARER, APPROVER or ADMIN
   (rules in `api/lib/permissions.py`). Users who existed before the
   migration become ADMIN; new users default to PREPARER. Admins manage

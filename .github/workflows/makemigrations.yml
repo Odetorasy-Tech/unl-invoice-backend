@@ -1,0 +1,58 @@
+name: Make migrations
+
+# Run by hand: Actions -> Make migrations -> Run workflow.
+# Creates any missing migration files from the models and saves them to the
+# branch. Then run "Deploy API": every deploy applies migrations (migrate)
+# before the new version goes live.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write   # to commit the new migration files
+
+jobs:
+  makemigrations:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:   # throwaway database so Django's checks run cleanly
+        image: postgres:17
+        env:
+          POSTGRES_USER: ci
+          POSTGRES_PASSWORD: ci
+          POSTGRES_DB: ci
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U ci" --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      DATABASE_URL: postgres://ci:ci@localhost:5432/ci
+      DB_SSLMODE: disable
+      DJANGO_SECRET_KEY: ci-only-not-secret
+      AUTH_SECRET: ci-only-not-secret
+      AWS_FILES_BUCKET: ci-only
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install
+        run: pip install -r requirements.txt
+
+      - name: Make migrations
+        run: python manage.py makemigrations api --noinput
+
+      - name: Save new files to the repo
+        run: |
+          if [ -z "$(git status --porcelain api/migrations)" ]; then
+            echo "No model changes. Nothing to save."
+            exit 0
+          fi
+          git status --short api/migrations
+          git config user.name "github-actions[bot]"
+          git config user.email "41898283+github-actions[bot]@users.noreply.github.com"
+          git add api/migrations
+          git commit -m "Add migrations"
+          git push
+          echo "Saved. Now run the 'Deploy API' workflow to apply them."

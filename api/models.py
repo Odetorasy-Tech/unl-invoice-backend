@@ -253,6 +253,11 @@ class DocumentColumns(models.Model):
     content_type = models.TextField()
     sort_order = models.IntegerField(default=0)
     created_at = models.DateTimeField(default=timezone.now)
+    # Added by migration 0005 (ALTER TABLE). Set once the file was shrunk /
+    # turned into a PDF; original_size/final_size in bytes.
+    optimized_at = models.DateTimeField(null=True, blank=True)
+    original_size = models.IntegerField(null=True, blank=True)
+    final_size = models.IntegerField(null=True, blank=True)
 
     class Meta:
         abstract = True
@@ -570,6 +575,28 @@ class MicrosoftConnection(models.Model):
 
     class Meta:
         db_table = "microsoft_connections"
+
+
+class SapConnection(models.Model):
+    """
+    Single row, id=1: login the app uses to create sales orders in SAP ByD
+    (ManageSalesOrderIn web service). Password encrypted (api/lib/crypto.py).
+    """
+
+    id = models.AutoField(primary_key=True)
+    endpoint_url = models.TextField()
+    username = models.CharField(max_length=200)
+    password_enc = models.TextField()
+    request_element = models.CharField(max_length=200, default="SalesOrderBundleMaintainRequest_sync")
+    request_namespace = models.CharField(max_length=300, default="http://sap.com/xi/SAPGlobal20/Global")
+    soap_action = models.TextField(blank=True, default="")
+    connected_by_user_id = models.CharField(max_length=64, null=True, blank=True)
+    connected_at = models.DateTimeField(default=timezone.now)
+    last_used_at = models.DateTimeField(null=True, blank=True)
+    last_error = models.TextField(null=True, blank=True)
+
+    class Meta:
+        db_table = "sap_connections"
 
 
 class ClientEmailSettings(models.Model):

@@ -13,6 +13,8 @@ from api.lib.errors import ApiError
 from api.lib.rows import camel, row
 from api.lib.serial import dec
 from api.lib.validate import int_param, parse
+from api.lib import doc_processing
+from api.lib.pdf_optimize import NOT_ALLOWED, allowed
 from api.models import Wcc, WccDocument, WccLineItem
 
 VENDOR_NAME = "Uniterm Nigeria Limited"
@@ -205,6 +207,8 @@ def documents(request, wcc_id):
     data = request.data
     if not data.get("objectPath") or not data.get("filename"):
         raise ApiError("Failed to attach document", 400)
+    if not allowed(data["filename"], data.get("contentType") or ""):
+        raise ApiError(NOT_ALLOWED, 400)
     current = WccDocument.objects.filter(wcc_id=wcc_id).aggregate(m=Max("sort_order"))["m"]
     doc = WccDocument.objects.create(
         wcc_id=wcc_id,
@@ -213,6 +217,7 @@ def documents(request, wcc_id):
         content_type=data.get("contentType") or "application/octet-stream",
         sort_order=0 if current is None else current + 1,
     )
+    doc_processing.schedule(WccDocument, doc.id)  # shrink / turn into PDF in the background
     return Response(row(doc), status=201)
 
 

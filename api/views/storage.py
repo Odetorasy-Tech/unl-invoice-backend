@@ -9,6 +9,7 @@ from rest_framework.response import Response
 
 from api.lib import storage
 from api.lib.errors import ApiError
+from api.lib.pdf_optimize import NOT_ALLOWED, allowed
 
 
 class UploadUrlBody(serializers.Serializer):
@@ -24,6 +25,8 @@ def request_upload_url(request):
     if not s.is_valid():
         raise ApiError("Missing or invalid required fields", 400)
     d = s.validated_data
+    if not allowed(d["name"], d["contentType"]):
+        raise ApiError(NOT_ALLOWED, 400)
     object_path = f"{int(time.time() * 1000)}-{random.randint(0, 10**9)}-{d['name']}"
     try:
         url = storage.presigned_put(storage.private_key(object_path), d["contentType"])
