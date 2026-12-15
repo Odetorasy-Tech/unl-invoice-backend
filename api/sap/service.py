@@ -35,7 +35,6 @@ from api.models import (
     LocationInvoice,
     SapClientConfig,
     SapProduct,
-    SapProjectTask,
     SapSettings,
     SapUploadBatch,
     SapUploadItem,
@@ -83,7 +82,6 @@ class Planned:
                         "quantity": i.quantity,
                         "itemType": i.item_type,
                         "amount": float(i.amount) if i.amount is not None else None,
-                        "projectTask": i.project_task,
                     }
                     for i in o.items
                 ],
@@ -167,32 +165,7 @@ def invoice_line_amounts(inv: Invoice, shape: str) -> list:
     return amounts
 
 
-_TASKS: set = set()
-
-
-def _load_tasks():
-    _TASKS.clear()
-    _TASKS.update(SapProjectTask.objects.filter(active=True).values_list("code", flat=True))
-
-
-def _apply_tasks(order: SalesOrder, cfg, chosen, warnings: list, problems: list):
-    """
-    Each line gets the task set for its product in the client's SAP settings,
-    unless the person picked another one on the confirm screen (chosen = list per line).
-    """
-    mapping = (cfg.project_tasks or {}) if cfg is not None else {}
-    for n, item in enumerate(order.items):
-        task = mapping.get(item.product_id, "")
-        if chosen is not None and n < len(chosen):
-            task = (chosen[n] or "").strip()
-        if task and task not in _TASKS:
-            problems.append(f"Line {n + 1}: project task {task} is not in Settings -> SAP -> Project tasks")
-        item.project_task = task
-        if not task:
-            warnings.append(f"Line {n + 1} ({item.product_id}): no project task")
-
-
-def _plan_invoice(inv: Invoice, client: Client, cfg, glob: SapSettings, posting_date: date | None, chosen=None) -> Planned:
+def _plan_invoice(inv: Invoice, client: Client, cfg, glob: SapSettings, posting_date: date | None) -> Planned:
     """
     Normal invoices (BORR, HELIX, Renaissance ...). Products per client:
       main = reimbursement (BORR 6066, HELIX 6060, Renaissance 6059)
@@ -236,16 +209,12 @@ def _plan_invoice(inv: Invoice, client: Client, cfg, glob: SapSettings, posting_
                 for p, a in zip(products, invoice_line_amounts(inv, shape), strict=True)
             ],
         )
-    warnings = []
-    if order is not None:
-        _apply_tasks(order, cfg, chosen, warnings, problems)
-        if problems:
-            order = None
+    warnings = []  # project tasks are no longer sent (left to SAP)
     return Planned(DOC_INVOICE, inv.id, inv.invoice_number, client.name, order, problems, warnings)
 
 
 def _plan_location(
-    inv: LocationInvoice, client: Client, cfg, glob: SapSettings, posting_date: date | None, chosen=None
+    inv: LocationInvoice, client: Client, cfg, glob: SapSettings, posting_date: date | None
 ) -> Planned:
     """Catering -> catering sales unit (U2000); rig rate -> rig rate sales unit (U1110, drilling)."""
     problems = []
@@ -279,19 +248,14 @@ def _plan_location(
             items=[SoItem(product, 1, glob.ship_from, glob.item_type, amount=round2(inv.split_amount))],
         )
     warnings = []
-    if order is not None:
-        _apply_tasks(order, cfg, chosen, warnings, problems)
-        if problems:
-            order = None
     return Planned(DOC_LOCATION, inv.id, inv.invoice_number, client.name, order, problems, warnings)
 
 
 def plan(items, posting_date: date | None = None) -> list[Planned]:
     """posting_date None = automatic per invoice (see auto_posting_date)."""
-    """items: [{"documentType": "INVOICE"|"LOCATION_INVOICE", "id": int, "projectTasks": [task per line] (optional)}]"""
+    """items: [{"documentType": "INVOICE"|"LOCATION_INVOICE", "id": int}]"""
     glob = sap_settings()
     _load_units()
-    _load_tasks()
     inv_ids = [i["id"] for i in items if i["documentType"] == DOC_INVOICE]
     loc_ids = [i["id"] for i in items if i["documentType"] == DOC_LOCATION]
     invoices = {i.id: i for i in Invoice.objects.filter(id__in=inv_ids)}
@@ -307,15 +271,13 @@ def plan(items, posting_date: date | None = None) -> list[Planned]:
             if not inv:
                 out.append(Planned(DOC_INVOICE, it["id"], "?", "", None, ["Invoice not found"]))
                 continue
-            out.append(_plan_invoice(inv, clients[inv.client_id], configs.get(inv.client_id), glob, posting_date,
-                                     it.get("projectTasks")))
+            out.append(_plan_invoice(inv, clients[inv.client_id], configs.get(inv.client_id), glob, posting_date))
         else:
             inv = locs.get(it["id"])
             if not inv:
                 out.append(Planned(DOC_LOCATION, it["id"], "?", "", None, ["Location invoice not found"]))
                 continue
-            out.append(_plan_location(inv, clients[inv.client_id], configs.get(inv.client_id), glob, posting_date,
-                                      it.get("projectTasks")))
+            out.append(_plan_location(inv, clients[inv.client_id], configs.get(inv.client_id), glob, posting_date))
     return out
 
 

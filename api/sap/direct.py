@@ -4,8 +4,9 @@ MaintainBundle operation) instead of the Excel add-in upload.
 
 Same values as the upload file (api/sap/upload_file.py): account, sales
 unit, description, external reference (invoice number), posting date,
-currency, gross flag, and per item product, quantity, ship-from, item type,
-net price and project task; optionally the invoice PDF as an attachment. Field names and order follow the add-in's own schema
+currency, gross flag, and per item product, quantity, ship-from and net
+price; optionally the invoice PDF as an attachment. Item type and project
+task are left to SAP. Field names and order follow the add-in's own schema
 (so_template.xlsx -> xl/xmlMaps.xml, ManageSalesOrderIn).
 
 Login: the SAP user saved in Settings -> SAP (a person's own SAP login, or
@@ -193,23 +194,15 @@ def build_request(so: SalesOrder, conn: SapConnection, check: bool = False) -> b
     """Element order follows ManageSalesOrderIn (managesalesorderin5)."""
     items = []
     for i, it in enumerate(so.items, start=1):
-        code = ITEM_TYPE_CODES.get(it.item_type, it.item_type)
+        # No item type and no project task: SAP takes both from the product / its own rules.
         items.append(
             '<Item actionCode="01">'
             + _el("ID", i * 10)
-            + _el("ProcessingTypeCode", code)
             + f'<ItemProduct actionCode="01">{_el("ProductInternalID", it.product_id)}</ItemProduct>'
             + f'<ItemScheduleLine actionCode="01">{_el("Quantity", it.quantity)}</ItemScheduleLine>'
             # ship-from (UN1000) the way the SAP Excel add-in sends it: no actionCode. With
             # actionCode="01" SAP answers "Change of location with role Ship From Location not permitted".
             + (f"<ShipFromItemLocation>{_el('LocationID', it.ship_from)}</ShipFromItemLocation>" if it.ship_from else "")
-            + (
-                '<ItemAccountingCodingBlockDistribution actionCode="01">'
-                '<AccountingCodingBlockAssignment actionCode="01">'
-                f"<ProjectTaskKey>{_el('TaskID', it.project_task)}</ProjectTaskKey>"
-                "</AccountingCodingBlockAssignment></ItemAccountingCodingBlockDistribution>"
-                if it.project_task else ""
-            )
             + (_price(it.amount, so.currency) if it.amount is not None else "")
             + "</Item>"
         )
@@ -314,7 +307,7 @@ def _attach(p, user) -> str:
     return ""
 
 
-PARTS = ("shipFrom", "price", "task", "attach")
+PARTS = ("shipFrom", "price", "attach")
 
 
 def _strip(order: SalesOrder, parts: dict):
@@ -324,8 +317,6 @@ def _strip(order: SalesOrder, parts: dict):
             it.ship_from = ""
         if not parts.get("price", True):
             it.amount = None
-        if not parts.get("task", True):
-            it.project_task = ""
 
 
 def send(planned_list, check: bool = False, attach: bool = False, user=None, parts: dict | None = None) -> list:

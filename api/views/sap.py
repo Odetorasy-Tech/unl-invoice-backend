@@ -233,7 +233,6 @@ MAX_DIRECT = 1  # one order per request keeps each call inside the 26 s proxy li
 class PartsBody(serializers.Serializer):
     shipFrom = serializers.BooleanField(required=False, default=True)
     price = serializers.BooleanField(required=False, default=True)
-    task = serializers.BooleanField(required=False, default=True)
     attach = serializers.BooleanField(required=False, default=True)
 
 
