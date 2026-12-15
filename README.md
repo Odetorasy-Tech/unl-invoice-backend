@@ -39,6 +39,15 @@ working. It uses the database copied to RDS and the files copied to S3.
   client code on each row, one row per line item, rows grouped into
   invoices. Blank invoice number = next number for that client and month.
   The upload is checked first; it creates all invoices or none.
+- **Supervisor approval (offline)** (Email dialog -> Send for approval): the
+  supervisor (any email address) gets the PDF package and the client email
+  that will go out; replies go to the preparer. After they approve (reply,
+  call, in person), Approvals page -> tick one or many -> "Approved - send to
+  client". Settings -> Email: supervisor's email and "approval required".
+- **Split invoices in one email**: a split pair (same split batch) is sent
+  together, one PDF each. Subject placeholders for any client format:
+  `{{invoiceNumbers}}`, `{{amounts}}` (USD90,318.80, NGN31,311,622.10),
+  `{{amountsSpaced}}`, `{{invoiceList}}`.
 - **Send to SAP directly** (Postings & Payments -> Send to SAP): creates the
   sales orders through SAP ByD's ManageSalesOrderIn web service with the
   same values as the upload file, saves the SAP sales order number and marks

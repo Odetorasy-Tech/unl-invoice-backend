@@ -3,6 +3,7 @@
 # database migrations, then rolls the API service onto the new image.
 #
 #   bash scripts/deploy.sh            build, push, migrate, roll out
+#                                     (SKIP_MIGRATE=1 skips migrate when nothing changed)
 #   bash scripts/deploy.sh migrate    only run migrations (current :latest image)
 #   bash scripts/deploy.sh restart    restart the API tasks (e.g. after a secret change)
 #   bash scripts/deploy.sh manage compress_documents
@@ -118,7 +119,9 @@ PREV_TYPE="$(aws ecr batch-get-image --region "$REGION" --repository-name "$REPO
 docker tag "$ECR_URI:$TAG" "$ECR_URI:latest"
 docker push "$ECR_URI:latest"
 
-if ! run_migrations; then
+if [ "${SKIP_MIGRATE:-0}" = "1" ]; then
+  echo "== No new migrations: migrate skipped"
+elif ! run_migrations; then
   if [ -n "$PREV_MANIFEST" ] && [ "$PREV_MANIFEST" != "None" ]; then
     echo "Putting the previous image back as :latest"
     aws ecr put-image --region "$REGION" --repository-name "$REPO" --image-tag latest \

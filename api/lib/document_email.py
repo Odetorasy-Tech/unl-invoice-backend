@@ -166,44 +166,72 @@ def _mark_sent(model, ids, terms_days):
             apply_tracking(obj, {"sentDate": today}, terms_days)
 
 
+def _amounts(pairs):
+    """[(currency, amount)] -> ('USD90,318.80, NGN31,311,622.10', 'USD 90,318.80, NGN 31,311,622.10')"""
+    return ", ".join(f"{c}{fmt(a)}" for c, a in pairs), ", ".join(f"{c} {fmt(a)}" for c, a in pairs)
+
+
 def invoice_bundle(invoice_id, user) -> Bundle:
+    """
+    One invoice, or the whole split pair (same split_batch_id, e.g. the USD
+    and NGN parts) as one email with one PDF per invoice.
+    """
     from api.views.invoices import serialize_invoice
 
     inv = Invoice.objects.filter(id=invoice_id).first()
     if not inv:
         raise ApiError("Invoice not found", 404)
+    group = [inv]
+    if inv.is_split and inv.split_batch_id:
+        group = list(Invoice.objects.filter(split_batch_id=inv.split_batch_id).order_by("invoice_number")) or [inv]
     client = Client.objects.get(id=inv.client_id)
-    data = serialize_invoice(inv)
-    amount_due = (inv.split_amount or 0) + inv.vat if inv.is_split else inv.total
+    cdict = client_dict(client)
+
+    def due(i):
+        return (i.split_amount or 0) + i.vat if i.is_split else i.total
+
+    def cur(i):
+        return i.split_currency if i.is_split and i.split_currency else i.currency
+
+    amounts, amounts_spaced = _amounts([(cur(i), due(i)) for i in group])
     values = {
         "invoiceNumber": inv.invoice_number,
+        "invoiceNumbers": ", ".join(i.invoice_number for i in group),
+        "amounts": amounts,
+        "amountsSpaced": amounts_spaced,
+        "invoiceList": "\n".join(f"- {i.invoice_number}: {cur(i)} {fmt(due(i))}" for i in group),
         "invoiceDate": ordinal_date(inv.invoice_date),
         "dueDate": ordinal_date(inv.due_date) if inv.due_date else "",
         "clientName": client.name,
         "clientCode": client.code,
         "period": inv.period,
         "description": inv.description or ((inv.line_items or [{}])[0] or {}).get("description", ""),
-        "currency": inv.split_currency if inv.is_split and inv.split_currency else inv.currency,
-        "amountDue": fmt(amount_due),
+        "currency": cur(inv),
+        "amountDue": fmt(due(inv)),
         "total": fmt(inv.total),
         "poNumber": inv.po_number or "",
         "nonPoRefNo": inv.non_po_ref_no or "",
         "rigWellName": inv.rig_well_name or "",
         **_sender_values(user),
     }
-    cdict = client_dict(client)
-    item = Item(
-        filename=invoice_file_name(data),
-        render=lambda: invoice_pdf(data, cdict, user_dicts(), signature_bytes(inv.prepared_by_signature)),
-        supporting=supporting(InvoiceDocument, invoice_id=inv.id),
-    )
+    items = []
+    for i in group:
+        data = serialize_invoice(i)
+        items.append(
+            Item(
+                filename=invoice_file_name(data),
+                render=lambda data=data, i=i: invoice_pdf(data, cdict, user_dicts(), signature_bytes(i.prepared_by_signature)),
+                supporting=supporting(InvoiceDocument, invoice_id=i.id),
+            )
+        )
+    ids = [i.id for i in group]
     return Bundle(
         "INVOICE",
         client,
-        [inv.id],
+        ids,
         values,
-        [item],
-        on_sent_to_client=lambda: _mark_sent(Invoice, [inv.id], client.payment_terms_days),
+        items,
+        on_sent_to_client=lambda: _mark_sent(Invoice, ids, client.payment_terms_days),
     )
 
 
@@ -236,6 +264,8 @@ def location_batch_bundle(split_batch_id, user) -> Bundle:
     values = {
         "invoiceNumbers": ", ".join(i.invoice_number for i in invoices),
         "invoiceList": "\n".join(f"- {i.invoice_number}: {i.currency} {fmt(i.total)}" for i in invoices),
+        "amounts": _amounts([(i.currency, i.total) for i in invoices])[0],
+        "amountsSpaced": _amounts([(i.currency, i.total) for i in invoices])[1],
         "invoiceDate": ordinal_date(first.invoice_date),
         "clientName": client.name,
         "clientCode": client.code,
@@ -282,6 +312,8 @@ def wcc_bundle(wcc_id, user, use_effective_quantity_only=False) -> Bundle:
         "serviceEntryNumber": w.service_entry_number or "",
         "clientName": client.name,
         "clientCode": client.code,
+        "amounts": _amounts([(c, a) for c, a in (("USD", w.total_usd), ("NGN", w.total_ngn)) if a])[0],
+        "amountsSpaced": _amounts([(c, a) for c, a in (("USD", w.total_usd), ("NGN", w.total_ngn)) if a])[1],
         "totalUsd": fmt(w.total_usd) if w.total_usd else "",
         "totalNgn": fmt(w.total_ngn) if w.total_ngn else "",
         **_sender_values(user),
@@ -314,7 +346,7 @@ def preview(bundle: Bundle, mode: str) -> dict:
     }
 
 
-def send(bundle: Bundle, user, *, mode, to, cc, user_ids, subject, body, mark_as_sent):
+def send(bundle: Bundle, user, *, mode, to, cc, user_ids, subject, body, mark_as_sent, reply_to=None):
     extra = [u.email for u in AppUser.objects.filter(id__in=user_ids or [])]
     to = clean_emails(list(to or []) + extra)
     cc = [e for e in clean_emails(cc) if e.lower() not in {t.lower() for t in to}]
@@ -350,7 +382,7 @@ def send(bundle: Bundle, user, *, mode, to, cc, user_ids, subject, body, mark_as
         subject=subject.strip(),
         body=body or "",
         attachments=attachments,
-        reply_to=settings_row.reply_to if settings_row else None,
+        reply_to=reply_to or (settings_row.reply_to if settings_row else None),
     )
     log_row = EmailLog(
         document_type=bundle.document_type,

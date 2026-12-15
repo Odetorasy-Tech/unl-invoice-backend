@@ -2,6 +2,7 @@
 from django.urls import path, re_path
 
 from api.views import (
+    approvals,
     bulk_invoices,
     auth,
     bank_accounts,
@@ -53,6 +54,7 @@ urlpatterns = [
     path("invoices/<int:parent_id>/documents/reorder", documents.invoice_documents_reorder),
     path("invoices/<int:parent_id>/documents/<int:document_id>", documents.invoice_document_delete),
     path("invoices/<int:invoice_id>/email", email.invoice_email),
+    path("invoices/<int:invoice_id>/email/request-approval", approvals.invoice_request),
     # ---- clients, settings, bank accounts
     path("clients", clients.clients),
     path("clients/<int:client_id>", clients.client_detail),
@@ -74,6 +76,7 @@ urlpatterns = [
     path("location-invoices", location_invoices.location_invoices),
     path("location-invoices/preview", location_invoices.preview),
     path("location-invoices/batches/<str:split_batch_id>/email", email.location_batch_email),
+    path("location-invoices/batches/<str:split_batch_id>/email/request-approval", approvals.location_batch_request),
     path("location-invoices/<int:invoice_id>", location_invoices.location_invoice_item),
     path("location-invoices/<int:invoice_id>/tracking", location_invoices.tracking),
     path("location-invoices/<int:invoice_id>/payments", location_invoices.payments),
@@ -98,6 +101,12 @@ urlpatterns = [
     path("wccs/<int:wcc_id>/documents/reorder", wcc.reorder_documents),
     path("wccs/<int:wcc_id>/documents/<int:document_id>", wcc.delete_document),
     path("wccs/<int:wcc_id>/email", email.wcc_email),
+    path("wccs/<int:wcc_id>/email/request-approval", approvals.wcc_request),
+    path("approvals", approvals.approvals),
+    path("approvals/send", approvals.approve_many),
+    path("approvals/<int:approval_id>", approvals.approval_item),
+    path("approvals/<int:approval_id>/approve", approvals.approve),
+    path("approvals/<int:approval_id>/reject", approvals.reject),
     # ---- email
     path("email/settings", email.email_settings),
     path("email/templates", email.templates),

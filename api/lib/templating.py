@@ -6,7 +6,11 @@ PLACEHOLDER = re.compile(r"\{\{\s*([A-Za-z][A-Za-z0-9_]*)\s*\}\}")
 # What each document type offers. Shown in Settings so people know what to type.
 PLACEHOLDERS = {
     "INVOICE": {
-        "invoiceNumber": "Invoice number",
+        "invoiceNumber": "Invoice number (the one you opened)",
+        "invoiceNumbers": "All invoice numbers sent together (split pair), e.g. UNLSN261019, UNLSN261020",
+        "amounts": "Amount per invoice with currency, e.g. USD90,318.80, NGN31,311,622.10",
+        "amountsSpaced": "Same with a space, e.g. USD 90,318.80, NGN 31,311,622.10",
+        "invoiceList": "One line per invoice: number, currency and amount",
         "invoiceDate": "Invoice date, e.g. 1st June, 2026",
         "dueDate": "Due date (if sent)",
         "clientName": "Client name",
@@ -26,6 +30,8 @@ PLACEHOLDERS = {
     "LOCATION_INVOICE": {
         "invoiceNumbers": "All invoice numbers in the batch, comma separated",
         "invoiceList": "One line per invoice: number, currency and amount",
+        "amounts": "Amount per invoice with currency, e.g. USD90,318.80, NGN31,311,622.10",
+        "amountsSpaced": "Same with a space, e.g. USD 90,318.80, NGN 31,311,622.10",
         "invoiceDate": "Invoice date",
         "clientName": "Client name",
         "clientCode": "Client code",
@@ -47,6 +53,8 @@ PLACEHOLDERS = {
         "serviceEntryNumber": "Service entry number",
         "clientName": "Client name",
         "clientCode": "Client code",
+        "amounts": "Totals with currency, e.g. USD90,318.80, NGN31,311,622.10",
+        "amountsSpaced": "Same with a space, e.g. USD 90,318.80, NGN 31,311,622.10",
         "totalUsd": "Total in USD",
         "totalNgn": "Total in NGN",
         "senderName": "Name of the person sending",

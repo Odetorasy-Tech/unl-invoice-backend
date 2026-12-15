@@ -552,10 +552,56 @@ class EmailSettings(models.Model):
     # Added by migration 0003. Blank = EMAIL_BACKEND env default. See api/lib/mailer.py.
     provider = models.CharField(max_length=20, blank=True, default="")
     fallback_provider = models.CharField(max_length=20, blank=True, default="")
+    # Added by migration 0007: client emails go to an approver first.
+    approval_required = models.BooleanField(default=False)
+    default_approver_user_id = models.CharField(max_length=64, null=True, blank=True)
+    default_approver_email = models.CharField(max_length=320, blank=True, default="")  # migration 0008
     updated_at = models.DateTimeField(null=True, blank=True)
 
     class Meta:
         db_table = "email_settings"
+
+
+class EmailApproval(models.Model):
+    """
+    A client email waiting for a supervisor. The supervisor gets the PDF
+    package by email and approves offline (replies / says so); then the
+    preparer clicks "Approved - send to client" (one or many at once) and the
+    prepared email goes to the client. An approver who is an app user can
+    also decide in the app.
+    """
+
+    STATUSES = ["PENDING", "SENT", "REJECTED", "FAILED"]
+
+    id = models.AutoField(primary_key=True)
+    document_type = models.CharField(max_length=20)  # INVOICE | LOCATION_INVOICE | WCC
+    bundle_key = models.CharField(max_length=100)  # invoice id / split batch id / wcc id
+    document_ids = models.JSONField(default=list)
+    client_id = models.IntegerField()
+    summary = models.TextField(blank=True, default="")  # e.g. invoice numbers, for lists
+    requested_by_user_id = models.CharField(max_length=64)
+    approver_user_id = models.CharField(max_length=64, blank=True, default="")  # "" = approver not in the app
+    # Added by migration 0008: approver who is not an app user (approves by email/in person).
+    approver_email = models.CharField(max_length=320, blank=True, default="")
+    approver_name = models.CharField(max_length=200, blank=True, default="")
+    to_emails = models.JSONField(default=list)
+    cc_emails = models.JSONField(default=list)
+    subject = models.TextField()
+    body = models.TextField(blank=True, default="")
+    mark_as_sent = models.BooleanField(default=True)
+    use_effective_quantity_only = models.BooleanField(default=False)
+    request_note = models.TextField(blank=True, default="")
+    status = models.CharField(max_length=10, default="PENDING")
+    decision_note = models.TextField(blank=True, default="")
+    decided_by_user_id = models.CharField(max_length=64, null=True, blank=True)
+    decided_at = models.DateTimeField(null=True, blank=True)
+    sent_log_id = models.IntegerField(null=True, blank=True)
+    error = models.TextField(blank=True, default="")
+    created_at = models.DateTimeField(default=timezone.now)
+
+    class Meta:
+        db_table = "email_approvals"
+        indexes = [models.Index(fields=["status", "approver_user_id"], name="email_approvals_status_idx")]
 
 
 class MicrosoftConnection(models.Model):

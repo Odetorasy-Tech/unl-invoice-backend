@@ -35,19 +35,20 @@ def client_default(client_id, currency) -> BankAccount | None:
 
 def resolve_bank(client_id, currency, bank_account_id=None) -> BankAccount:
     """
-    The bank account an invoice uses: the one explicitly chosen, otherwise
-    the client's default for that currency. Raises a 400 if neither exists.
+    The bank account an invoice uses. If the client has a default for that
+    currency, the default is always used (the form locks the picker too);
+    otherwise the one explicitly chosen. Raises a 400 if neither exists.
     """
+    default = client_default(client_id, currency)
+    if default:
+        return default
     if bank_account_id:
         account = get_bank(bank_account_id)
         if not account:
             raise ApiError(f"Bank account {bank_account_id} not found", 400)
         return account
-    account = client_default(client_id, currency)
-    if not account:
-        raise ApiError(
+    raise ApiError(
             f"No bank account selected and this client has no default {currency} bank account. "
             "Pick one, or set a default in Settings > Clients.",
             400,
         )
-    return account

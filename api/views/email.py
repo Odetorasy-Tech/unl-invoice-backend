@@ -28,6 +28,9 @@ class GeneralSettingsBody(serializers.Serializer):
     generalCc = _emails()
     replyTo = serializers.CharField(required=False, allow_null=True, allow_blank=True)
     provider = serializers.ChoiceField(choices=[""] + list(mailer.PROVIDERS), required=False)
+    approvalRequired = serializers.BooleanField(required=False)
+    defaultApproverUserId = serializers.CharField(required=False, allow_null=True, allow_blank=True)
+    defaultApproverEmail = serializers.CharField(required=False, allow_blank=True, max_length=320)
     fallbackProvider = serializers.ChoiceField(choices=[""] + list(mailer.PROVIDERS), required=False)
 
 
@@ -35,6 +38,9 @@ def _settings_json(obj):
     return {
         "generalCc": obj.general_cc or [],
         "replyTo": obj.reply_to,
+        "approvalRequired": obj.approval_required,
+        "defaultApproverUserId": obj.default_approver_user_id,
+        "defaultApproverEmail": obj.default_approver_email or "",
         "provider": obj.provider or "",
         "fallbackProvider": obj.fallback_provider or "",
         "defaultProvider": mailer.default_provider(),
@@ -56,6 +62,12 @@ def email_settings(request):
         if "replyTo" in body:
             reply = (body["replyTo"] or "").strip()
             obj.reply_to = de.clean_emails([reply])[0] if reply else None
+        if "approvalRequired" in body:
+            obj.approval_required = body["approvalRequired"]
+        if "defaultApproverUserId" in body:
+            obj.default_approver_user_id = body["defaultApproverUserId"] or None
+        if "defaultApproverEmail" in body:
+            obj.default_approver_email = (de.clean_emails([body["defaultApproverEmail"]]) or [""])[0] if body["defaultApproverEmail"].strip() else ""
         for src, dst in (("provider", "provider"), ("fallbackProvider", "fallback_provider")):
             if src in body:
                 if body[src] and not mailer.configured(body[src]):
@@ -207,6 +219,13 @@ def _handle(request, make_bundle):
             raise ApiError("mode must be client or internal", 400)
         return Response(de.preview(make_bundle(False), mode))
     body = parse(SendBody, request.data)
+    if body["mode"] == "client":
+        from api.lib.permissions import has_role
+        from api.models import EmailSettings
+
+        es = EmailSettings.objects.filter(id=1).first()
+        if es and es.approval_required and not has_role(request.user, "APPROVER"):
+            raise ApiError("Client emails need approval first: use \"Send for approval\"", 403)
     bundle = make_bundle(body.get("useEffectiveQuantityOnly", False))
     return Response(
         de.send(

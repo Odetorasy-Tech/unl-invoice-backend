@@ -42,3 +42,6 @@ def test_rules():
     assert required_role("GET", "/api/invoices/bulk/template") == "VIEWER"
     assert required_role("POST", "/api/sap/connection") == "ADMIN"
     assert required_role("POST", "/api/sap/direct") == "APPROVER"
+    assert required_role("POST", "/api/approvals/3/approve") == "PREPARER"
+    assert required_role("POST", "/api/approvals/send") == "PREPARER"
+    assert required_role("POST", "/api/invoices/3/email/request-approval") == "PREPARER"

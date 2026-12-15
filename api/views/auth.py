@@ -169,8 +169,9 @@ def logout(request):
 @api_view(["GET"])
 def list_users(request):
     rows = [
-        {"id": u.id, "email": u.email, "firstName": u.first_name, "lastName": u.last_name, "position": u.position}
-        for u in AppUser.objects.only("id", "email", "first_name", "last_name", "position")
+        {"id": u.id, "email": u.email, "firstName": u.first_name, "lastName": u.last_name, "position": u.position,
+         "role": u.role}
+        for u in AppUser.objects.only("id", "email", "first_name", "last_name", "position", "role")
     ]
     rows.sort(key=lambda r: f"{r['firstName'] or ''} {r['lastName'] or ''}".strip().lower())
     return Response(rows)
