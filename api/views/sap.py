@@ -230,9 +230,18 @@ def connection(request):
 MAX_DIRECT = 1  # one order per request keeps each call inside the 26 s proxy limit
 
 
+class PartsBody(serializers.Serializer):
+    shipFrom = serializers.BooleanField(required=False, default=True)
+    price = serializers.BooleanField(required=False, default=True)
+    task = serializers.BooleanField(required=False, default=True)
+    attach = serializers.BooleanField(required=False, default=True)
+
+
 class DirectBody(BatchBody):
     check = serializers.BooleanField(required=False, default=False)  # SAP checks only, saves nothing
     attachPdf = serializers.BooleanField(required=False, default=True)
+    # "Find the cause": check with some parts left out (check only)
+    parts = PartsBody(required=False, allow_null=True)
 
 
 @api_view(["POST"])
@@ -243,9 +252,12 @@ def send_direct(request):
     body = parse(DirectBody, request.data)
     if len(body["items"]) > MAX_DIRECT:
         raise ApiError(f"Send at most {MAX_DIRECT} invoice per request", 400)
+    if body.get("parts") and not body["check"]:
+        raise ApiError("Leaving parts out is only for checks", 400)
     planned = service.plan(body["items"], _posting_date(body))
     try:
-        results = direct.send(planned, check=body["check"], attach=body["attachPdf"], user=request.user)
+        results = direct.send(planned, check=body["check"], attach=body["attachPdf"], user=request.user,
+                              parts=body.get("parts"))
     except direct.SapError as exc:
         raise ApiError(str(exc), 400)
     return Response({"results": results, "posted": sum(r["status"] == "POSTED" for r in results)})

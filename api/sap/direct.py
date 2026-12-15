@@ -258,6 +258,8 @@ def parse_response(status: int, body: bytes) -> dict:
         text = (fault.text or "").strip()
         if "Authorization role missing" in text or "authoriz" in text.lower():
             text += " (this SAP user may not use the sales order service; use the communication arrangement user)"
+        if "RABAX" in text:
+            text += " (SAP crashed on part of the order; use 'Find the cause' on the confirm screen)"
         raise SapError(f"SAP refused: {text}")
     so_id = None
     for e in root.iter():
@@ -312,7 +314,21 @@ def _attach(p, user) -> str:
     return ""
 
 
-def send(planned_list, check: bool = False, attach: bool = False, user=None) -> list:
+PARTS = ("shipFrom", "price", "task", "attach")
+
+
+def _strip(order: SalesOrder, parts: dict):
+    """Leaves out the parts switched off (used by 'Find the cause', check only)."""
+    for it in order.items:
+        if not parts.get("shipFrom", True):
+            it.ship_from = ""
+        if not parts.get("price", True):
+            it.amount = None
+        if not parts.get("task", True):
+            it.project_task = ""
+
+
+def send(planned_list, check: bool = False, attach: bool = False, user=None, parts: dict | None = None) -> list:
     """
     Sends each planned order. Successful ones get the SO number and are marked posted.
     check=True: SAP only checks each order (nothing is saved, nothing is marked).
@@ -331,6 +347,9 @@ def send(planned_list, check: bool = False, attach: bool = False, user=None) -> 
         if existing:  # never create a second sales order for the same invoice
             results.append({**base, "status": "SKIPPED", "message": f"Already in SAP as sales order {existing}"})
             continue
+        if parts is not None:
+            _strip(p.order, parts)
+            attach = attach and parts.get("attach", True)
         note = _attach(p, user) if attach else ""
         try:
             r = send_order(p.order, conn, check)
