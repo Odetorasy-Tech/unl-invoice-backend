@@ -28,7 +28,6 @@ class SoItem:
     ship_from: str = "UN1000"
     item_type: str = "Service - fixed price without actuals"
     amount: object = None  # Decimal net price of the line (direct sending only; the Excel template has no column)
-    project_task: str = ""  # SAP project task ID (direct sending only)
 
 
 @dataclass

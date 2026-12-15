@@ -151,8 +151,6 @@ urlpatterns = [
     path("sap/products", sap.products),
     path("sap/products/<int:product_id>", sap.product_item),
     path("sap/direct", sap.send_direct),
-    path("sap/project-tasks", sap.project_tasks),
-    path("sap/project-tasks/<int:task_id>", sap.project_task_item),
     # ---- storage
     path("storage/uploads/request-url", storage.request_upload_url),
     re_path(r"^storage/public-objects/(?P<file_path>.+)$", storage.public_object),

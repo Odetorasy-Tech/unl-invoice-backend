@@ -72,18 +72,6 @@ def client_configs(request):
     )
 
 
-def _project_task_map(data: dict) -> dict:
-    """{product code: task code}; blank tasks are dropped, unknown tasks refused."""
-    from api.models import SapProjectTask
-
-    out = {str(k).strip(): str(v or "").strip() for k, v in data.items() if str(k).strip() and str(v or "").strip()}
-    known = set(SapProjectTask.objects.filter(code__in=out.values()).values_list("code", flat=True))
-    bad = sorted(set(out.values()) - known)
-    if bad:
-        raise ApiError(f"Unknown project task: {', '.join(bad)}", 400)
-    return out
-
-
 @api_view(["GET", "PUT"])
 def client_config(request, client_id):
     if not Client.objects.filter(id=client_id).exists():
@@ -96,8 +84,6 @@ def client_config(request, client_id):
         obj = obj or SapClientConfig(client_id=client_id)
         for k, v in values.items():
             setattr(obj, k, v)
-        if isinstance(request.data.get("projectTasks"), dict):
-            obj.project_tasks = _project_task_map(request.data["projectTasks"])
         obj.updated_at = timezone.now()
         obj.save()
     return Response(row(obj) if obj else None)
@@ -109,10 +95,6 @@ def client_config(request, client_id):
 class DocRef(serializers.Serializer):
     documentType = serializers.ChoiceField(choices=["INVOICE", "LOCATION_INVOICE"])
     id = serializers.IntegerField()
-    # project task per sales order line, as confirmed on the posting screen (optional)
-    projectTasks = serializers.ListField(
-        child=serializers.CharField(allow_blank=True, max_length=24), required=False, allow_null=True
-    )
 
 
 class BatchBody(serializers.Serializer):
@@ -299,14 +281,13 @@ class ProductBody(serializers.Serializer):
 @api_view(["GET"])
 def catalog(request):
     """Sales units, products and categories in one call (for the pickers)."""
-    from api.models import SAP_CATEGORIES, SapProduct, SapProjectTask, SapSalesUnit
+    from api.models import SAP_CATEGORIES, SapProduct, SapSalesUnit
 
     return Response(
         {
             "categories": [{"code": k, "name": v} for k, v in SAP_CATEGORIES.items()],
             "salesUnits": [_unit_json(u) for u in SapSalesUnit.objects.order_by("code")],
             "products": [_product_json(p) for p in SapProduct.objects.select_related("sales_unit").order_by("code")],
-            "projectTasks": [_task_json(t) for t in SapProjectTask.objects.order_by("code")],
         }
     )
 
@@ -380,57 +361,3 @@ def product_item(request, product_id):
         obj.delete()
         return Response(status=204)
     return Response(_product_json(_save_product(obj, parse(ProductBody, request.data))))
-
-
-# ---------------------------------------------------------------- catalog: project tasks
-
-
-def _task_json(t):
-    return {"id": t.id, "code": t.code, "name": t.name, "active": t.active}
-
-
-class TaskBody(serializers.Serializer):
-    code = serializers.CharField(max_length=24)
-    name = serializers.CharField(max_length=150)
-    active = serializers.BooleanField(required=False, default=True)
-
-
-def _save_task(obj, b):
-    from api.models import SapProjectTask
-
-    code = b["code"].strip().upper()
-    if SapProjectTask.objects.filter(code=code).exclude(id=getattr(obj, "id", None)).exists():
-        raise ApiError(f"Project task {code} already exists", 400)
-    old_code = getattr(obj, "code", None)
-    obj.code, obj.name, obj.active, obj.updated_at = code, b["name"].strip(), b["active"], timezone.now()
-    obj.save()
-    if old_code and old_code != code:  # renamed: keep client settings pointing at it
-        for cfg in SapClientConfig.objects.all():
-            tasks = cfg.project_tasks or {}
-            if old_code in tasks.values():
-                cfg.project_tasks = {k: (code if v == old_code else v) for k, v in tasks.items()}
-                cfg.save(update_fields=["project_tasks"])
-    return obj
-
-
-@api_view(["POST"])
-def project_tasks(request):
-    from api.models import SapProjectTask
-
-    return Response(_task_json(_save_task(SapProjectTask(), parse(TaskBody, request.data))), status=201)
-
-
-@api_view(["PUT", "DELETE"])
-def project_task_item(request, task_id):
-    from api.models import SapProjectTask
-
-    obj = SapProjectTask.objects.filter(id=task_id).first()
-    if not obj:
-        raise ApiError("Project task not found", 404)
-    if request.method == "DELETE":
-        used = [c.client_id for c in SapClientConfig.objects.all() if obj.code in (c.project_tasks or {}).values()]
-        if used:
-            raise ApiError("Clients use this project task. Change their SAP settings first.", 400)
-        obj.delete()
-        return Response(status=204)
-    return Response(_task_json(_save_task(obj, parse(TaskBody, request.data))))

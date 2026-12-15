@@ -1,5 +1,6 @@
 """Errors in the same JSON shape the Express API used: {"error": "..."}."""
 import logging
+import uuid
 
 from rest_framework import exceptions, status
 from rest_framework.response import Response
@@ -33,11 +34,28 @@ def first_error_message(detail):
     return None
 
 
+SERVER_ERROR = (
+    "Something went wrong on our side and nothing was changed. Please try again. "
+    "If it keeps happening, send this code to support: {ref}"
+)
+
+
+def server_error_body(where="?"):
+    ref = uuid.uuid4().hex[:8].upper()
+    log.exception("Unhandled error %s in %s", ref, where)
+    return {"error": SERVER_ERROR.format(ref=ref), "reference": ref}
+
+
 def exception_handler(exc, context):
     if isinstance(exc, ApiError):
         return Response({"error": str(exc.detail), **exc.extra}, status=exc.status_code)
     if isinstance(exc, exceptions.NotAuthenticated):
-        return Response({"error": "Authentication required"}, status=status.HTTP_401_UNAUTHORIZED)
+        return Response({"error": "You are signed out. Please sign in again."}, status=status.HTTP_401_UNAUTHORIZED)
+    if isinstance(exc, exceptions.PermissionDenied):
+        return Response({"error": str(exc.detail)}, status=403)
+    if isinstance(exc, exceptions.Throttled):
+        wait = f" Wait {int(exc.wait)} seconds, then try again." if exc.wait else " Wait a little, then try again."
+        return Response({"error": "Too many tries." + wait}, status=429)
     if isinstance(exc, exceptions.AuthenticationFailed):
         return Response({"error": str(exc.detail)}, status=status.HTTP_401_UNAUTHORIZED)
     if isinstance(exc, exceptions.ValidationError):
@@ -45,12 +63,26 @@ def exception_handler(exc, context):
             {"error": first_error_message(exc.detail) or "Bad request"}, status=status.HTTP_400_BAD_REQUEST
         )
     if isinstance(exc, exceptions.ParseError):
-        return Response({"error": "Bad request"}, status=status.HTTP_400_BAD_REQUEST)
+        return Response({"error": "The app sent something the server could not read. Refresh the page and try again."},
+                        status=status.HTTP_400_BAD_REQUEST)
     if isinstance(exc, exceptions.MethodNotAllowed):
-        return Response({"error": "Method not allowed"}, status=405)
+        return Response({"error": "This action is not available here. Refresh the page and try again."}, status=405)
     if isinstance(exc, exceptions.NotFound):
-        return Response({"error": "Not found"}, status=404)
+        return Response({"error": "We could not find that. It may have been deleted."}, status=404)
     if isinstance(exc, exceptions.APIException):
         return Response({"error": str(exc.detail)}, status=exc.status_code)
-    log.exception("Unhandled error in %s", context.get("view").__class__.__name__ if context else "?")
-    return Response({"error": "Internal server error"}, status=500)
+    where = context.get("view").__class__.__name__ if context else "?"
+    return Response(server_error_body(where), status=500)
+
+
+# Errors raised outside DRF views (middleware, unknown URLs) also answer in JSON.
+def handler404(request, exception=None):
+    from django.http import JsonResponse
+
+    return JsonResponse({"error": "We could not find that page or item."}, status=404)
+
+
+def handler500(request):
+    from django.http import JsonResponse
+
+    return JsonResponse(server_error_body(request.path), status=500)

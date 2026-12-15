@@ -3,7 +3,7 @@ import os
 os.environ.setdefault("DJANGO_SETTINGS_MODULE", "config.settings")
 
 try:
-    from api.lib.permissions import required_role
+    from api.lib.permissions import denied_message, required_role
 except Exception:  # Django not installed in this environment
     import pathlib
     import re
@@ -15,6 +15,7 @@ except Exception:  # Django not installed in this environment
     mod = types.ModuleType("perm")
     exec(code, mod.__dict__)
     required_role = mod.required_role
+    denied_message = mod.denied_message
 
 
 def test_rules():
@@ -47,5 +48,10 @@ def test_rules():
     assert required_role("POST", "/api/invoices/3/email/request-approval") == "PREPARER"
     assert required_role("POST", "/api/sap/products") == "ADMIN"
     assert required_role("DELETE", "/api/sap/sales-units/2") == "ADMIN"
-    assert required_role("POST", "/api/sap/project-tasks") == "ADMIN"
-    assert required_role("PUT", "/api/sap/project-tasks/4") == "ADMIN"
+
+
+def test_denied_message_names_the_roles():
+    from types import SimpleNamespace
+
+    msg = denied_message(SimpleNamespace(role="PREPARER"), "ADMIN")
+    assert "Admin" in msg and "Preparer" in msg and "403" not in msg

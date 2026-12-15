@@ -34,7 +34,7 @@ RULES = [
     (WRITE, r"^clients/\d+/(default-bank-accounts|email-settings|sap|report-settings)$", "ADMIN"),
     (WRITE, r"^bank-accounts", "ADMIN"),
     (WRITE, r"^email/(settings|templates|test|microsoft)", "ADMIN"),
-    (WRITE, r"^sap/(settings|connection|sales-units|products|project-tasks)", "ADMIN"),
+    (WRITE, r"^sap/(settings|connection|sales-units|products)", "ADMIN"),
     (WRITE, r"^automation/settings$", "ADMIN"),
     (WRITE, r"^(locations|location-rates|location-catering-prices|location-payment-splits)", "APPROVER"),
     # money, posting, SAP, jobs
@@ -63,10 +63,25 @@ def has_role(user, role: str) -> bool:
     return isinstance(user, AppUser) and RANK.get(user.role or "VIEWER", 0) >= RANK[role]
 
 
+ROLE_LABEL = {"VIEWER": "Viewer", "PREPARER": "Preparer", "APPROVER": "Approver", "ADMIN": "Admin"}
+
+
+def denied_message(user, needed: str) -> str:
+    have = ROLE_LABEL.get(getattr(user, "role", None) or "VIEWER", "Viewer")
+    return (
+        f"Only a {ROLE_LABEL[needed]} or higher can do this. Your role is {have}. "
+        "Ask an admin to change your role in Settings > Users if you need it."
+    )
+
+
 class RoleAccess(permissions.BasePermission):
     message = "Your role doesn't allow this. Ask an admin."
 
     def has_permission(self, request, view):
         if not isinstance(request.user, AppUser):
             return False
-        return has_role(request.user, required_role(request.method, request.path))
+        needed = required_role(request.method, request.path)
+        if has_role(request.user, needed):
+            return True
+        self.message = denied_message(request.user, needed)  # DRF shows this to the user
+        return False
