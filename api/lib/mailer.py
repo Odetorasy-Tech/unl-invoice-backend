@@ -232,11 +232,20 @@ def _recipients(header_value):
     return [{"emailAddress": {"address": a}} for _, a in getaddresses([header_value or ""]) if a]
 
 
+SENDMAIL_LIMIT = 3_900_000  # Graph rejects request bodies over 4 MB
+
+
 def _graph(msg: EmailMessage, token: str, mailbox_url: str):
-    """Draft -> attachments (big ones in chunks) -> send. Handles attachments up to ~24 MB in total."""
+    """
+    Normal case: one sendMail call (needs only Mail.Send), attachments inline.
+    That works while the whole request stays under 4 MB (about 2.8 MB of files).
+    Bigger emails need a draft + upload sessions, which Microsoft only allows
+    with Mail.ReadWrite. Without it (MS_GRAPH_LARGE_FILES=false, the default)
+    a big email raises, and the backup provider (e.g. Turbify) sends it.
+    """
     auth = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
     html = msg.get_body(preferencelist=("html", "plain"))
-    draft = {
+    message = {
         "subject": str(msg["Subject"] or ""),
         "body": {
             "contentType": "HTML" if html.get_content_subtype() == "html" else "Text",
@@ -246,14 +255,37 @@ def _graph(msg: EmailMessage, token: str, mailbox_url: str):
         "ccRecipients": _recipients(msg["Cc"]),
     }
     if msg["Reply-To"]:
-        draft["replyTo"] = _recipients(msg["Reply-To"])
-    _, created = _http("POST", f"{mailbox_url}/messages", json.dumps(draft).encode(), auth)
-    base = f"{mailbox_url}/messages/{urllib.parse.quote(created['id'], safe='')}"
+        message["replyTo"] = _recipients(msg["Reply-To"])
+    files = [
+        (part.get_filename() or "attachment", part.get_content_type(), part.get_payload(decode=True) or b"")
+        for part in msg.iter_attachments()
+    ]
 
-    for part in msg.iter_attachments():
-        data = part.get_payload(decode=True) or b""
-        name = part.get_filename() or "attachment"
-        ctype = part.get_content_type()
+    inline = dict(message, attachments=[
+        {
+            "@odata.type": "#microsoft.graph.fileAttachment",
+            "name": name,
+            "contentType": ctype,
+            "contentBytes": base64.b64encode(data).decode(),
+        }
+        for name, ctype, data in files
+    ])
+    payload = json.dumps({"message": inline, "saveToSentItems": True}).encode()
+    if len(payload) <= SENDMAIL_LIMIT:
+        _http("POST", f"{mailbox_url}/sendMail", payload, auth)
+        return
+
+    if not settings.MS_GRAPH_LARGE_FILES:
+        mb = sum(len(d) for _, _, d in files) / 1024 / 1024
+        raise RuntimeError(
+            f"Attachments ({mb:.1f} MB) are too big for Outlook sending (about 2.8 MB max without "
+            "the Mail.ReadWrite permission)"
+        )
+
+    # Large: draft -> attachments (big ones in chunks) -> send. Needs Mail.ReadWrite.
+    _, created = _http("POST", f"{mailbox_url}/messages", json.dumps(message).encode(), auth)
+    base = f"{mailbox_url}/messages/{urllib.parse.quote(created['id'], safe='')}"
+    for name, ctype, data in files:
         if len(data) <= SMALL:
             _http("POST", f"{base}/attachments", json.dumps({
                 "@odata.type": "#microsoft.graph.fileAttachment",
@@ -273,5 +305,4 @@ def _graph(msg: EmailMessage, token: str, mailbox_url: str):
                 "Content-Length": str(len(chunk)),
                 "Content-Range": f"bytes {start}-{start + len(chunk) - 1}/{len(data)}",
             }, timeout=120)
-
     _http("POST", f"{base}/send", b"", {"Authorization": f"Bearer {token}", "Content-Length": "0"})

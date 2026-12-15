@@ -171,6 +171,9 @@ MS_CLIENT_SECRET = env("MS_CLIENT_SECRET", "")
 MS_SENDER = env("MS_SENDER", "")  # mailbox that sends, e.g. accounts@uniterm.com
 # From header for both Microsoft options, e.g. "Uniterm Accounts <accounts@uniterm.com>"
 MS_FROM = env("MS_FROM", MS_SENDER or MS_SMTP_USER)
+# Emails over ~2.8 MB of attachments need Mail.ReadWrite (drafts). Off by default:
+# Mail.Send alone cannot do it, so those go through the backup provider.
+MS_GRAPH_LARGE_FILES = env("MS_GRAPH_LARGE_FILES", "false").lower() in ("1", "true", "yes")
 # c) "Connect my Outlook": one person signs in; the app sends only as them.
 #    Uses MS_TENANT_ID / MS_CLIENT_ID / MS_CLIENT_SECRET from the app registration.
 #    Must match the Redirect URI in the app registration exactly.

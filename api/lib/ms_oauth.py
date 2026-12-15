@@ -20,6 +20,8 @@ from django.conf import settings
 from django.utils import timezone
 
 SCOPES = "offline_access openid email profile https://graph.microsoft.com/User.Read https://graph.microsoft.com/Mail.Send"
+if settings.MS_GRAPH_LARGE_FILES:  # drafts for big attachments
+    SCOPES += " https://graph.microsoft.com/Mail.ReadWrite"
 STATE_TTL = 15 * 60
 _cache = {"token": None, "expires": 0.0}
 
