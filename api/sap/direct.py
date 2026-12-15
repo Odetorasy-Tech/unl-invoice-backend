@@ -105,6 +105,17 @@ def wsdl_details(wsdl: bytes) -> dict:
     return out
 
 
+WRONG_LINK = (
+    "That link opens the SAP screen, not the sales order web service. In Settings > SAP, "
+    "paste the Manage Sales Orders service link (it contains /sap/bc/srt/)."
+)
+
+
+def _is_web_page(body: bytes) -> bool:
+    head = (body or b"")[:300].lstrip().lower()
+    return head.startswith(b"<!doctype html") or head.startswith(b"<html")
+
+
 def connect(endpoint: str, username: str, password: str, user_id: str) -> SapConnection:
     """Checks the login against SAP, then saves it (password encrypted)."""
     url = normalise_endpoint(endpoint)
@@ -114,6 +125,8 @@ def connect(endpoint: str, username: str, password: str, user_id: str) -> SapCon
         raise SapError("SAP says the username or password is wrong")
     if status == 403:
         raise SapError("SAP accepted the login but this user may not use the sales order service")
+    if _is_web_page(body):
+        raise SapError(WRONG_LINK)
     details = wsdl_details(body) if status == 200 and b"definitions" in body else {}
     conn, _ = SapConnection.objects.update_or_create(
         id=1,
@@ -189,6 +202,8 @@ def parse_response(status: int, body: bytes) -> dict:
     """{'salesOrderId': str|None, 'errors': [...], 'warnings': [...]}"""
     if status == 401:
         raise SapError("SAP login failed (wrong or expired password). Reconnect SAP in Settings -> SAP")
+    if _is_web_page(body):
+        raise SapError(WRONG_LINK)
     try:
         root = ET.fromstring(body)
     except ET.ParseError:

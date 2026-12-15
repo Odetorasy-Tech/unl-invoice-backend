@@ -146,3 +146,40 @@ def read_sales_order_file(data: bytes) -> dict:
         "externalReference": (str(values.get("External Reference") or "").strip() or None),
         "accountId": values.get("Account ID"),
     }
+
+
+# ---------------------------------------------------------------- SAP "Sales Orders" list export
+
+
+def read_sales_order_list(data: bytes) -> list[dict] | None:
+    """
+    Reads SAP's sales order list export (Sales Orders > All Orders > Export to
+    Excel). Returns one dict per row, or None if the file is not that list.
+    Read straight from the XML: SAP leaves out cell addresses, which openpyxl rejects.
+    """
+    import xml.etree.ElementTree as ET
+    import zipfile
+
+    ns = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+    try:
+        with zipfile.ZipFile(BytesIO(data)) as z:
+            sheet = z.read("xl/worksheets/sheet1.xml")
+    except (zipfile.BadZipFile, KeyError):
+        return None
+    rows = []
+    for r in ET.fromstring(sheet).iter(ns + "row"):
+        vals = []
+        for c in r.findall(ns + "c"):
+            t, v = c.find(f"{ns}is/{ns}t"), c.find(ns + "v")
+            vals.append(((t.text if t is not None else v.text if v is not None else "") or "").strip())
+        rows.append(vals)
+    head = next((i for i, r in enumerate(rows) if "Sales Order ID" in r and "External Reference" in r), None)
+    if head is None:
+        return None
+    cols = rows[head]
+    out = []
+    for r in rows[head + 1:]:
+        row = dict(zip(cols, r))
+        if row.get("Sales Order ID"):
+            out.append(row)
+    return out

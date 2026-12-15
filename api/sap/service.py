@@ -20,10 +20,12 @@ import uuid
 import zipfile
 from dataclasses import dataclass
 from datetime import date, datetime
+from decimal import Decimal
 from zoneinfo import ZoneInfo
 
 from django.conf import settings
 from django.db import transaction
+from django.db.models import Q
 from django.utils import timezone
 
 from api.lib import storage
@@ -38,7 +40,7 @@ from api.models import (
     SapUploadItem,
 )
 
-from .upload_file import SalesOrder, SoItem, build_sales_order_file, read_sales_order_file
+from .upload_file import SalesOrder, SoItem, build_sales_order_file, read_sales_order_file, read_sales_order_list
 
 LAGOS = ZoneInfo("Africa/Lagos")
 DOC_INVOICE, DOC_LOCATION = "INVOICE", "LOCATION_INVOICE"
@@ -320,13 +322,18 @@ def _iter_files(filename: str, data: bytes):
 
 def import_results(files):
     """
-    files: [(filename, bytes)] - .xlsx files (or zips of them) after upload in
-    the SAP add-in, which writes the new Sales Order ID into each file.
+    files: [(filename, bytes)] - either
+    - SAP's sales order list export (Sales Orders > All Orders > Export), or
+    - upload files after the SAP add-in wrote the Sales Order ID back (or zips of them).
     Matching invoices get the SAP sales order number and are marked posted.
     """
     results = []
     for filename, data in files:
         for name, content in _iter_files(filename, data):
+            rows = read_sales_order_list(content)
+            if rows is not None:
+                results += _import_list(name, rows)
+                continue
             try:
                 info = read_sales_order_file(content)
             except Exception:  # noqa: BLE001
@@ -339,15 +346,87 @@ def import_results(files):
             if not so_id:
                 results.append({"file": name, "invoiceNumber": ref, "status": "no sales order ID yet (not uploaded?)"})
                 continue
-            target = Invoice.objects.filter(invoice_number=ref).first() or LocationInvoice.objects.filter(
-                invoice_number=ref
-            ).first()
+            target = _find_invoice(ref)
             if not target:
                 results.append({"file": name, "invoiceNumber": ref, "status": "invoice not found"})
                 continue
-            target.sap_sales_order_number = so_id
-            target.posted = True
-            target.updated_at = timezone.now()
-            target.save(update_fields=["sap_sales_order_number", "posted", "updated_at"])
-            results.append({"file": name, "invoiceNumber": ref, "salesOrderId": so_id, "status": "posted"})
+            results.append({"file": name, "invoiceNumber": ref, "salesOrderId": so_id, "status": _set_so(target, so_id)})
+    return results
+
+
+def _find_invoice(ref):
+    return Invoice.objects.filter(invoice_number=ref).first() or LocationInvoice.objects.filter(invoice_number=ref).first()
+
+
+def _set_so(target, so_id) -> str:
+    """Never overwrites a different number already in the app."""
+    current = (target.sap_sales_order_number or "").strip()
+    if current and current != so_id:
+        return f"not changed: app already has {current}"
+    if current == so_id and target.posted:
+        return "already set"
+    target.sap_sales_order_number = so_id
+    target.posted = True
+    target.updated_at = timezone.now()
+    target.save(update_fields=["sap_sales_order_number", "posted", "updated_at"])
+    return "posted"
+
+
+def _amount(v):
+    try:
+        return Decimal(str(v).replace(",", ""))
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _import_list(name, rows):
+    """One result per invoice in the app that appears in the list; other SAP rows are only counted."""
+    by_ref = {}
+    for r in rows:
+        ref = (r.get("External Reference") or "").strip().upper()
+        if ref:
+            by_ref.setdefault(ref, []).append(r)
+    refs = list(by_ref)
+    found = {i.invoice_number.upper(): i for i in Invoice.objects.filter(invoice_number__in=refs)}
+    for li in LocationInvoice.objects.filter(invoice_number__in=refs):
+        found.setdefault(li.invoice_number.upper(), li)
+    # invoice numbers may differ only by case
+    missing = [r for r in refs if r not in found]
+    if missing:
+        q = Q()
+        for r in missing:
+            q |= Q(invoice_number__iexact=r)
+        for model in (Invoice, LocationInvoice):
+            for obj in model.objects.filter(q):
+                found.setdefault(obj.invoice_number.upper(), obj)
+
+    results = []
+    for ref, inv in sorted(found.items()):
+        live = [r for r in by_ref[ref] if (r.get("Cancellation Status") or "").lower() != "canceled"]
+        if not live:
+            results.append({"file": name, "invoiceNumber": inv.invoice_number, "status": "canceled in SAP"})
+            continue
+        pick = live
+        if len(pick) > 1:  # same total and currency as the app
+            total = _amount(inv.total)
+            same = [
+                r for r in pick
+                if (r.get("Total (Currency)") or "").upper() == (inv.currency or "").upper()
+                and total is not None and _amount(r.get("Total")) is not None
+                and abs(_amount(r.get("Total")) - total) < 1
+            ]
+            pick = same or pick
+        if len(pick) > 1:
+            current = (inv.sap_sales_order_number or "").strip()
+            ids = ", ".join(r["Sales Order ID"] for r in pick)
+            results.append({
+                "file": name, "invoiceNumber": inv.invoice_number, "salesOrderId": current or None,
+                "status": f"check: SAP has {len(pick)} sales orders ({ids})",
+            })
+            continue
+        so_id = pick[0]["Sales Order ID"]
+        results.append({"file": name, "invoiceNumber": inv.invoice_number, "salesOrderId": so_id, "status": _set_so(inv, so_id)})
+    other = len(refs) - len(found)
+    if other:
+        results.append({"file": name, "status": f"{other} other sales orders in the list are not invoices in the app"})
     return results
