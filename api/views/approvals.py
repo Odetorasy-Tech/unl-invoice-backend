@@ -191,14 +191,29 @@ def request_approval(request, document_type, key):
             reply_to=request.user.email,  # the supervisor's "approved" reply comes back to the preparer
         )
     except ApiError:
-        approval.delete()
+        approval.delete()  # the old request (if any) stays valid
         raise
+    _replace_older(approval, request.user)
     return Response(_json(approval, _users(request.user.id, approval.approver_user_id)), status=201)
+
+
+def _replace_older(new: EmailApproval, user):
+    """Resent for approval: any older waiting request for the same invoice(s) can no longer be sent."""
+    ids = set(map(str, new.document_ids or []))
+    old = [
+        a for a in EmailApproval.objects.filter(document_type=new.document_type, status="PENDING").exclude(id=new.id)
+        if a.bundle_key == new.bundle_key or ids & set(map(str, a.document_ids or []))
+    ]
+    for a in old:
+        a.status = "REPLACED"
+        a.decided_by_user_id, a.decided_at = user.id, timezone.now()
+        a.decision_note = f"Resent for approval as #{new.id}"
+        a.save(update_fields=["status", "decided_by_user_id", "decided_at", "decision_note"])
 
 
 @api_view(["GET"])
 def approvals(request):
-    """?status=PENDING|SENT|REJECTED|FAILED|all &mine=1 (sent by me or waiting for me)"""
+    """?status=PENDING|SENT|REJECTED|FAILED|REPLACED|all &mine=1 (sent by me or waiting for me)"""
     qs = EmailApproval.objects.order_by("-id")
     status = request.query_params.get("status", "PENDING")
     if status != "all":
@@ -237,6 +252,8 @@ def _decidable(request, approval_id) -> EmailApproval:
     a = EmailApproval.objects.filter(id=approval_id).first()
     if not a:
         raise ApiError("Approval request not found", 404)
+    if a.status == "REPLACED":
+        raise ApiError(f"Out of date: {a.decision_note}. Use the newer request.", 400)
     if a.status != "PENDING":
         raise ApiError(f"Already {a.status.lower()}", 400)
     if not _may_decide(request.user, a):

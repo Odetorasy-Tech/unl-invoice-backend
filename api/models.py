@@ -571,7 +571,7 @@ class EmailApproval(models.Model):
     also decide in the app.
     """
 
-    STATUSES = ["PENDING", "SENT", "REJECTED", "FAILED"]
+    STATUSES = ["PENDING", "SENT", "REJECTED", "FAILED", "REPLACED"]  # REPLACED = resent for approval
 
     id = models.AutoField(primary_key=True)
     document_type = models.CharField(max_length=20)  # INVOICE | LOCATION_INVOICE | WCC
