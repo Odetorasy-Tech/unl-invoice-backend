@@ -10,6 +10,8 @@ NEW: supervisor approval for client emails (works offline).
    "Rejected" with the reason.
 A supervisor who is an app user can also do step 3 themselves.
 """
+from html import escape
+
 from django.conf import settings
 from django.db.models import Q
 from django.utils import timezone
@@ -81,6 +83,61 @@ def _users(*ids):
     }
 
 
+
+def _approval_email(a: EmailApproval, client_name: str, summary: str, sender: str, link: str):
+    """The supervisor's email: our note on top, the client email shown in its own box below."""
+    greeting = f"Dear {a.approver_name}," if a.approver_name else "Hello,"
+    intro = (
+        f"Please review the attached invoice package for {client_name} ({summary}) "
+        "and reply to approve it before it is sent to the client."
+    )
+
+    # plain text (for mail apps that do not show HTML)
+    text = (
+        f"{greeting}\n\n{intro}\n\n"
+        + (f"Note: {a.request_note}\n\n" if a.request_note else "")
+        + (f"You can also approve it in the app: {link}\n\n" if link else "")
+        + f"Kind regards,\n{sender}\n\n"
+        + "=" * 60 + "\n"
+        + "EMAIL THAT WILL GO TO THE CLIENT (not sent yet)\n"
+        + "=" * 60 + "\n"
+        + f"To: {', '.join(a.to_emails)}\n"
+        + (f"CC: {', '.join(a.cc_emails)}\n" if a.cc_emails else "")
+        + f"Subject: {a.subject}\n"
+        + "-" * 60 + "\n"
+        + f"{a.body}\n"
+        + "=" * 60 + "\n"
+        + "END OF CLIENT EMAIL\n"
+    )
+
+    # HTML: light styling, inline so Outlook and Gmail keep it
+    def e(v):
+        return escape(v or "")
+
+    def lines(v):
+        return e(v).replace("\n", "<br>")
+
+    font = "font-family:Arial,Helvetica,sans-serif;font-size:14px;color:#111827;"
+    head = f"To: {e(', '.join(a.to_emails))}<br>"
+    if a.cc_emails:
+        head += f"CC: {e(', '.join(a.cc_emails))}<br>"
+    head += f"Subject: <b>{e(a.subject)}</b>"
+    html = (
+        f'<div style="{font}line-height:1.5;max-width:640px;">'
+        f"<p>{e(greeting)}</p><p>{e(intro)}</p>"
+        + (f"<p><b>Note:</b> {lines(a.request_note)}</p>" if a.request_note else "")
+        + (f'<p>You can also approve it in the app: <a href="{e(link)}">{e(link)}</a></p>' if link else "")
+        + f"<p>Kind regards,<br>{e(sender)}</p>"
+        + '<div style="border:1px solid #d1d5db;border-radius:6px;margin-top:20px;">'
+        + '<div style="background:#f3f4f6;padding:8px 12px;font-size:12px;font-weight:bold;color:#374151;">'
+        + "EMAIL THAT WILL GO TO THE CLIENT (not sent yet)</div>"
+        + f'<div style="padding:8px 12px;font-size:13px;color:#4b5563;border-bottom:1px solid #e5e7eb;">{head}</div>'
+        + f'<div style="padding:12px;">{lines(a.body)}</div>'
+        + "</div></div>"
+    )
+    return text, html
+
+
 class RequestBody(serializers.Serializer):
     approverEmail = serializers.CharField(required=False, allow_blank=True, default="")
     approverName = serializers.CharField(required=False, allow_blank=True, default="")
@@ -125,23 +182,12 @@ def request_approval(request, document_type, key):
         use_effective_quantity_only=b["useEffectiveQuantityOnly"],
         request_note=b["note"].strip(),
     )
-    greeting = f"Dear {approval.approver_name}," if approval.approver_name else "Hello,"
-    internal_body = (
-        f"{greeting}\n\n"
-        f"Please review the attached invoice package for {bundle.client.name} "
-        f"({summary}) and reply to approve it before it is sent to the client.\n\n"
-        + (f"Note: {approval.request_note}\n\n" if approval.request_note else "")
-        + (f"You can also approve it in the app: {_app_link(f'/approvals/{approval.id}')}\n\n" if approver else "")
-        + "----- Email that will go to the client -----\n"
-        + f"To: {', '.join(approval.to_emails)}\n"
-        + (f"CC: {', '.join(approval.cc_emails)}\n" if approval.cc_emails else "")
-        + f"Subject: {approval.subject}\n\n{approval.body}\n\n"
-        + f"Kind regards,\n{_name(request.user)}"
-    )
+    link = _app_link(f"/approvals/{approval.id}") if approver else ""
+    internal_body, internal_html = _approval_email(approval, bundle.client.name, summary, _name(request.user), link)
     try:
         de.send(
             bundle, request.user, mode="internal", to=[approver_email], cc=[], user_ids=[],
-            subject=f"For approval: {approval.subject}", body=internal_body, mark_as_sent=False,
+            subject=f"For approval: {approval.subject}", body=internal_body, html=internal_html, mark_as_sent=False,
             reply_to=request.user.email,  # the supervisor's "approved" reply comes back to the preparer
         )
     except ApiError:

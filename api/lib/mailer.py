@@ -43,7 +43,7 @@ PROVIDERS = {
 LEGACY = {"smtp": "turbify", "graph": "microsoft_graph"}
 
 
-def build_message(*, to, cc, subject, body, attachments, reply_to=None):
+def build_message(*, to, cc, subject, body, attachments, reply_to=None, html=None):
     msg = EmailMessage()
     msg["From"] = settings.EMAIL_FROM
     msg["To"] = ", ".join(to)
@@ -55,7 +55,8 @@ def build_message(*, to, cc, subject, body, attachments, reply_to=None):
     msg["Date"] = formatdate(localtime=True)
     msg["Message-ID"] = make_msgid(domain=(settings.EMAIL_FROM.split("@")[-1].strip("> ") or None))
     msg.set_content(body)
-    html = "<div style=\"font-family:Arial,sans-serif;font-size:14px\">" + escape(body).replace("\n", "<br>") + "</div>"
+    if html is None:  # plain text body shown as simple HTML
+        html = "<div style=\"font-family:Arial,sans-serif;font-size:14px\">" + escape(body).replace("\n", "<br>") + "</div>"
     msg.add_alternative(html, subtype="html")
     for filename, content_type, data in attachments:
         maintype, _, subtype = (content_type or "application/octet-stream").partition("/")

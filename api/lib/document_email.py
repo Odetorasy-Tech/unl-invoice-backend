@@ -346,7 +346,7 @@ def preview(bundle: Bundle, mode: str) -> dict:
     }
 
 
-def send(bundle: Bundle, user, *, mode, to, cc, user_ids, subject, body, mark_as_sent, reply_to=None):
+def send(bundle: Bundle, user, *, mode, to, cc, user_ids, subject, body, mark_as_sent, reply_to=None, html=None):
     extra = [u.email for u in AppUser.objects.filter(id__in=user_ids or [])]
     to = clean_emails(list(to or []) + extra)
     cc = [e for e in clean_emails(cc) if e.lower() not in {t.lower() for t in to}]
@@ -383,6 +383,7 @@ def send(bundle: Bundle, user, *, mode, to, cc, user_ids, subject, body, mark_as
         body=body or "",
         attachments=attachments,
         reply_to=reply_to or (settings_row.reply_to if settings_row else None),
+        html=html,
     )
     log_row = EmailLog(
         document_type=bundle.document_type,
