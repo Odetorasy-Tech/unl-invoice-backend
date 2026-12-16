@@ -51,6 +51,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          cache: pip   # reuse downloaded packages until requirements.txt changes
 
       - name: Install
         run: pip install -r requirements.txt pytest
@@ -106,8 +107,11 @@ jobs:
           role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
 
+      - uses: docker/setup-buildx-action@v3   # needed for the ECR layer cache
+
       - name: Build, push, migrate (if needed), roll out
         env:
+          BUILDX_CACHE: "1"
           SKIP_MIGRATE: ${{ steps.mig.outputs.run == 'true' && '0' || '1' }}
         run: bash scripts/deploy.sh
 

@@ -107,7 +107,17 @@ fi
 
 echo "== Building $REPO:$TAG"
 aws ecr get-login-password --region "$REGION" | docker login --username AWS --password-stdin "$REGISTRY"
-docker build --platform linux/amd64 -t "$ECR_URI:$TAG" .
+if [ "${BUILDX_CACHE:-0}" = "1" ]; then
+  # Layer cache kept in ECR (tag :buildcache). The system packages and the
+  # pip install layers are reused until the Dockerfile or requirements.txt
+  # change, so a normal deploy only copies the code.
+  docker buildx build --platform linux/amd64 --load \
+    --cache-from "type=registry,ref=$ECR_URI:buildcache" \
+    --cache-to "type=registry,ref=$ECR_URI:buildcache,mode=max,image-manifest=true,oci-mediatypes=true" \
+    -t "$ECR_URI:$TAG" .
+else
+  docker build --platform linux/amd64 -t "$ECR_URI:$TAG" .
+fi
 docker push "$ECR_URI:$TAG"
 
 # Remember the current :latest so a failed migration can put it back.
