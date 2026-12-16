@@ -9,6 +9,7 @@ from rest_framework.decorators import api_view
 from rest_framework.response import Response
 
 from api.lib import banks
+from api.lib import service_entries as se_lib
 from api.lib.calc import D, HUNDRED, calc_invoice_totals, round2
 from api.lib.errors import ApiError
 from api.lib.rows import row
@@ -58,6 +59,8 @@ class InvoiceBody(serializers.Serializer):
     bankAccountId = serializers.IntegerField(required=False, allow_null=True)
     splits = SplitBody(many=True, required=False)
     splitCurrency = serializers.ChoiceField(choices=["NGN", "USD"], required=False, allow_null=True)
+    # pro forma: no bank details, kept out of SAP/reports/tracking (create only)
+    isProforma = serializers.BooleanField(required=False, default=False)
 
 
 class TrackingBody(serializers.Serializer):
@@ -164,8 +167,11 @@ def amount_due(inv: Invoice):
 @api_view(["GET", "POST"])
 def invoices(request):
     if request.method == "GET":
-        qs = Invoice.objects.order_by("-created_at")
         p = request.query_params
+        if p.get("proforma") == "true":
+            qs = Invoice.all_objects.filter(is_proforma=True).order_by("-created_at")
+        else:
+            qs = Invoice.objects.order_by("-created_at")
         if p.get("type") in ("PO", "NON_PO", "NONE"):
             qs = qs.filter(invoice_type=p["type"])
         client_id = int_param(p.get("clientId"))
@@ -193,7 +199,13 @@ def create_invoices(body, user) -> list:
     line_items = _line_items(body)
     t = calc_invoice_totals(line_items, markup, body["applyVatOnSubtotal"])
     prepared = resolve_prepared_by(user, body.get("preparedBy"))
-    core = {**_core_fields(body, line_items, markup), **_prepared_fields(prepared), "posted": False, "paid": False}
+    proforma = bool(body.get("isProforma"))
+    core = {
+        **_core_fields(body, line_items, markup), **_prepared_fields(prepared),
+        "posted": False, "paid": False, "is_proforma": proforma,
+    }
+    if body.get("seNumber") and not proforma:
+        se_lib.ensure(body["seNumber"], client_id=body["clientId"], po_number=body.get("poNumber"))
 
     splits = body.get("splits") or []
     if splits:
@@ -202,6 +214,9 @@ def create_invoices(body, user) -> list:
             raise ApiError(error, 400)
         resolved = []
         for s in splits:
+            if proforma:  # no bank details on a pro forma
+                resolved.append((s, None))
+                continue
             account = banks.resolve_bank(body["clientId"], s["payableIn"], s.get("bankAccountId"))
             if account.currency != s["payableIn"]:
                 raise ApiError(
@@ -219,8 +234,8 @@ def create_invoices(body, user) -> list:
                     Invoice.objects.create(
                         **core,
                         invoice_number=_split_invoice_number(body["invoiceNumber"], i, len(resolved)),
-                        bank_account_id=account.id,
-                        bank_account_snapshot=banks.snapshot(account),
+                        bank_account_id=account.id if account else None,
+                        bank_account_snapshot=banks.snapshot(account) if account else None,
                         is_split=True,
                         split_percent=D(s["percent"]),
                         split_currency=s["payableIn"],
@@ -235,12 +250,12 @@ def create_invoices(body, user) -> list:
                 )
         return created
 
-    account = banks.resolve_bank(body["clientId"], body["currency"], body.get("bankAccountId"))
+    account = None if proforma else banks.resolve_bank(body["clientId"], body["currency"], body.get("bankAccountId"))
     inv = Invoice.objects.create(
         **core,
         invoice_number=body["invoiceNumber"],
-        bank_account_id=account.id,
-        bank_account_snapshot=banks.snapshot(account),
+        bank_account_id=account.id if account else None,
+        bank_account_snapshot=banks.snapshot(account) if account else None,
         is_split=False,
         sub_total_a=t["subTotalA"],
         service_charge=t["serviceCharge"],
@@ -273,9 +288,9 @@ def summary(request):
 
 @api_view(["GET", "PUT", "DELETE"])
 def invoice_item(request, invoice_id):
-    inv = Invoice.objects.filter(id=invoice_id).first()
+    inv = Invoice.all_objects.filter(id=invoice_id).first()  # invoices and pro formas
     if request.method == "DELETE":
-        Invoice.objects.filter(id=invoice_id).delete()
+        Invoice.all_objects.filter(id=invoice_id).delete()
         return Response(status=204)
     if not inv:
         raise ApiError("Not found", 404)
@@ -287,13 +302,15 @@ def invoice_item(request, invoice_id):
     # Bank account: as sent; if not sent, keep the invoice's current one;
     # if it has none, fall back to the client's default for the currency.
     target_currency = body.get("splitCurrency") or inv.split_currency or body["currency"]
-    if body.get("bankAccountId"):
+    if inv.is_proforma:
+        account = None
+    elif body.get("bankAccountId"):
         account = banks.resolve_bank(body["clientId"], target_currency, body["bankAccountId"])
     elif inv.bank_account_id:
         account = banks.get_bank(inv.bank_account_id) or banks.resolve_bank(body["clientId"], target_currency)
     else:
         account = banks.resolve_bank(body["clientId"], target_currency)
-    if inv.is_split and target_currency and account.currency != target_currency:
+    if account and inv.is_split and target_currency and account.currency != target_currency:
         raise ApiError(
             f"Bank account currency ({account.currency}) does not match the split's payable currency ({target_currency})",
             400,
@@ -310,9 +327,11 @@ def invoice_item(request, invoice_id):
         for k, v in _prepared_fields(resolve_prepared_by(request.user, body.get("preparedBy"))).items():
             setattr(inv, k, v)
     inv.invoice_number = body["invoiceNumber"]
-    if account.id != inv.bank_account_id or not inv.bank_account_snapshot:
+    if account and (account.id != inv.bank_account_id or not inv.bank_account_snapshot):
         inv.bank_account_snapshot = banks.snapshot(account)
-    inv.bank_account_id = account.id
+    inv.bank_account_id = account.id if account else None
+    if body.get("seNumber") and not inv.is_proforma:
+        se_lib.ensure(body["seNumber"], client_id=body["clientId"], po_number=body.get("poNumber"))
     inv.sub_total_a = t["subTotalA"]
     inv.service_charge = t["serviceCharge"]
     inv.sub_total_b = t["subTotalB"]
@@ -416,3 +435,75 @@ def payments(request, invoice_id):
         inv.updated_at = timezone.now()
         inv.save(update_fields=["paid", "updated_at"])
     return Response(serialize_payment(payment), status=201)
+
+
+class ConvertBody(serializers.Serializer):
+    invoiceNumber = serializers.CharField()  # the real invoice number (split parts get consecutive endings)
+    invoiceDate = serializers.CharField(required=False, allow_blank=True)
+
+
+@api_view(["POST"])
+def convert_proforma(request, invoice_id):
+    """Turns a pro forma (and its split part) into real invoice(s): new number, client's default bank."""
+    body = parse(ConvertBody, request.data)
+    inv = Invoice.all_objects.filter(id=invoice_id, is_proforma=True).first()
+    if not inv:
+        raise ApiError("This pro forma was not found, or it is already an invoice.", 404)
+    group = [inv]
+    if inv.is_split and inv.split_batch_id:
+        group = list(Invoice.all_objects.filter(split_batch_id=inv.split_batch_id, is_proforma=True).order_by("invoice_number"))
+    numbers = [_split_invoice_number(body["invoiceNumber"].strip(), i, len(group)) for i in range(len(group))]
+    taken = set(Invoice.all_objects.filter(invoice_number__in=numbers).values_list("invoice_number", flat=True))
+    from api.models import LocationInvoice
+
+    taken |= set(LocationInvoice.objects.filter(invoice_number__in=numbers).values_list("invoice_number", flat=True))
+    if taken:
+        raise ApiError(f"Invoice number {', '.join(sorted(taken))} is already used. Pick the next free number.", 400)
+    with transaction.atomic():
+        for i, number in zip(group, numbers, strict=True):
+            currency = i.split_currency or i.currency
+            account = banks.resolve_bank(i.client_id, currency)
+            i.invoice_number = number
+            i.is_proforma = False
+            if body.get("invoiceDate"):
+                i.invoice_date = body["invoiceDate"]
+            i.bank_account_id = account.id
+            i.bank_account_snapshot = banks.snapshot(account)
+            i.updated_at = timezone.now()
+            i.save()
+            if i.se_number:
+                se_lib.ensure(i.se_number, client_id=i.client_id, po_number=i.po_number)
+    return Response([serialize_invoice(i) for i in group])
+
+
+@api_view(["GET"])
+def duplicates(request):
+    """
+    Possible duplicates of an invoice about to be saved: same client and period
+    with the same total, or the same client, PO and period in the same currency.
+    """
+    p = request.query_params
+    client_id = int_param(p.get("clientId"))
+    period = (p.get("period") or "").strip().upper()
+    if not client_id or not period:
+        return Response([])
+    po = (p.get("poNumber") or "").strip().upper()
+    currency = (p.get("currency") or "").upper()
+    try:
+        total = D(p.get("total")) if p.get("total") not in (None, "") else None
+    except Exception:  # noqa: BLE001
+        total = None
+    exclude = int_param(p.get("excludeId"))
+    out = []
+    for inv in Invoice.objects.filter(client_id=client_id).exclude(id=exclude or 0):
+        if (inv.period or "").strip().upper() != period:
+            continue
+        reasons = []
+        if total is not None and abs(D(inv.total) - total) < D("0.01"):
+            reasons.append("same period and total")
+        if po and (inv.po_number or "").strip().upper() == po and (not currency or inv.currency == currency):
+            reasons.append("same PO and period")
+        if reasons:
+            out.append({"id": inv.id, "invoiceNumber": inv.invoice_number, "invoiceDate": inv.invoice_date,
+                        "currency": inv.currency, "total": float(inv.total), "reason": " and ".join(reasons)})
+    return Response(out[:10])

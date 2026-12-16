@@ -9,6 +9,7 @@ from rest_framework import serializers
 from rest_framework.decorators import api_view
 from rest_framework.response import Response
 
+from api.lib import service_entries as se_lib
 from api.lib.errors import ApiError
 from api.lib.rows import camel, row
 from api.lib.serial import dec
@@ -102,7 +103,17 @@ def wccs(request):
         client_id = int_param(request.query_params.get("clientId"))
         if client_id:
             qs = qs.filter(client_id=client_id)
-        return Response([wcc_row(w) for w in qs])
+        items = list(qs)
+        statuses = se_lib.wcc_statuses(items)
+        data = []
+        for w in items:
+            r = wcc_row(w)
+            r["seStatus"] = statuses.get(w.id, "NO_SE")
+            r["seStatusLabel"] = se_lib.STATUS_LABELS[r["seStatus"]]
+            data.append(r)
+        if request.query_params.get("seStatus"):
+            data = [r for r in data if r["seStatus"] == request.query_params["seStatus"]]
+        return Response(data)
 
     data = dict(request.data)
     items = [i for i in (data.pop("lineItems", None) or []) if has_line_data(i)]
@@ -170,9 +181,12 @@ def assign_po(request, wcc_id):
     with transaction.atomic():
         WccLineItem.objects.filter(wcc_id=wcc_id, id__in=body["lineItemIds"]).update(
             po_number=body["poNumber"].strip(),
-            service_entry_number=(body.get("serviceEntryNumber") or "").strip() or None,
+            service_entry_number=se_lib.norm(body.get("serviceEntryNumber")) or None,
             converted_to_po=True,
         )
+        if se_lib.norm(body.get("serviceEntryNumber")):  # the SE now belongs to this WCC
+            w = Wcc.objects.get(id=wcc_id)
+            se_lib.ensure(body["serviceEntryNumber"], client_id=w.client_id, wcc_id=w.id, po_number=body["poNumber"])
     rows = WccLineItem.objects.filter(id__in=body["lineItemIds"]).order_by("id")
     return Response([row(l, decimals="string") for l in rows])
 

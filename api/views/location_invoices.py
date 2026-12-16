@@ -9,6 +9,7 @@ from rest_framework.decorators import api_view
 from rest_framework.response import Response
 
 from api.lib import banks
+from api.lib import service_entries as se_lib
 from api.lib.calc import (
     D,
     calc_catering_line,
@@ -360,6 +361,8 @@ def location_invoices(request):
             else:
                 number = f"{client_code}-{prefix}-{seq}-{i + 1}" if len(splits) > 1 else f"{client_code}-{prefix}-{seq}"
             account = BankAccount.objects.filter(id=split["bankAccountId"]).first()
+            if body.get("seNumber"):
+                se_lib.ensure(body["seNumber"], client_id=location.client_id, po_number=body.get("poNumber"))
             inv = LocationInvoice.objects.create(
                 invoice_number=number,
                 kind=body["kind"],
@@ -421,6 +424,8 @@ def location_invoice_item(request, invoice_id):
         inv.currency = match["currency"]
         inv.se_number = body.get("seNumber")
         inv.po_number = body.get("poNumber")
+        if inv.se_number:
+            se_lib.ensure(inv.se_number, client_id=inv.client_id, po_number=inv.po_number)
         if "preparedBy" in body:
             p = resolve_prepared_by(request.user, body.get("preparedBy"))
             inv.prepared_by = p["prepared_by"]

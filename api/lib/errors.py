@@ -47,6 +47,17 @@ def server_error_body(where="?"):
 
 
 def exception_handler(exc, context):
+    from django.db import IntegrityError
+
+    if isinstance(exc, IntegrityError):
+        text = str(exc)
+        if "invoice_number" in text:
+            return Response({"error": "That invoice number is already used. Pick the next free number and save again."},
+                            status=409)
+        if "se_number" in text:
+            return Response({"error": "That SE number already exists."}, status=409)
+        return Response({"error": "This clashes with something already saved (it may already exist). "
+                                  "Refresh the page and check before trying again."}, status=409)
     if isinstance(exc, ApiError):
         return Response({"error": str(exc.detail), **exc.extra}, status=exc.status_code)
     if isinstance(exc, exceptions.NotAuthenticated):

@@ -112,7 +112,10 @@ def supporting(model, **filters):
 
 def get_template(document_type, client_id):
     t = EmailTemplate.objects.filter(document_type=document_type, client_id=client_id).first()
-    return t or EmailTemplate.objects.filter(document_type=document_type, client_id__isnull=True).first()
+    t = t or EmailTemplate.objects.filter(document_type=document_type, client_id__isnull=True).first()
+    if t is None and document_type == "PROFORMA":  # no pro forma template yet: use the invoice one
+        return get_template("INVOICE", client_id)
+    return t
 
 
 def suggested_recipients(client_id, mode):
@@ -146,6 +149,7 @@ class Bundle:
     values: dict
     items: list
     on_sent_to_client: Callable[[], None] | None = None
+    template_type: str | None = None  # email template to use, if not document_type (PROFORMA)
 
 
 def _sender_values(user):
@@ -178,12 +182,12 @@ def invoice_bundle(invoice_id, user) -> Bundle:
     """
     from api.views.invoices import serialize_invoice
 
-    inv = Invoice.objects.filter(id=invoice_id).first()
+    inv = Invoice.all_objects.filter(id=invoice_id).first()  # pro formas are emailed the same way
     if not inv:
         raise ApiError("Invoice not found", 404)
     group = [inv]
     if inv.is_split and inv.split_batch_id:
-        group = list(Invoice.objects.filter(split_batch_id=inv.split_batch_id).order_by("invoice_number")) or [inv]
+        group = list(Invoice.all_objects.filter(split_batch_id=inv.split_batch_id).order_by("invoice_number")) or [inv]
     client = Client.objects.get(id=inv.client_id)
     cdict = client_dict(client)
 
@@ -225,6 +229,8 @@ def invoice_bundle(invoice_id, user) -> Bundle:
             )
         )
     ids = [i.id for i in group]
+    if inv.is_proforma:  # own email template; sending does not start the payment clock
+        return Bundle("INVOICE", client, ids, values, items, template_type="PROFORMA")
     return Bundle(
         "INVOICE",
         client,
@@ -325,7 +331,7 @@ def wcc_bundle(wcc_id, user, use_effective_quantity_only=False) -> Bundle:
 
 
 def preview(bundle: Bundle, mode: str) -> dict:
-    tpl = get_template(bundle.document_type, bundle.client.id)
+    tpl = get_template(bundle.template_type or bundle.document_type, bundle.client.id)
     subject_t, body_t = (tpl.subject, tpl.body) if tpl else ("", "")
     to, cc = suggested_recipients(bundle.client.id, mode)
     return {
@@ -339,7 +345,9 @@ def preview(bundle: Bundle, mode: str) -> dict:
         "subject": templating.render(subject_t, bundle.values),
         "body": templating.render(body_t, bundle.values),
         "templateId": tpl.id if tpl else None,
-        "unknownPlaceholders": templating.unknown_placeholders(subject_t + "\n" + body_t, bundle.document_type),
+        "unknownPlaceholders": templating.unknown_placeholders(
+            subject_t + "\n" + body_t, bundle.template_type or bundle.document_type
+        ),
         "attachments": [
             {"filename": i.filename, "supportingDocuments": [s[0] for s in i.supporting]} for i in bundle.items
         ],

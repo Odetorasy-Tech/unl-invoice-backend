@@ -193,3 +193,58 @@ def client_report_settings(request, client_id):
         "label": obj.label if obj else "",
         "splitKeywords": obj.split_keywords if obj else [],
     })
+
+
+# ---------------------------------------------------------------- ageing / statements
+
+
+def _stage(request):
+    return "all" if request.query_params.get("stage") == "all" else "sent"
+
+
+@api_view(["GET"])
+def ageing_report(request):
+    from api.reports import ageing
+
+    data = ageing.rows(int_param(request.query_params.get("clientId")), _stage(request))
+    summ = ageing.summary(data)
+    return Response({"buckets": ageing.BUCKETS, "summary": summ, "totals": ageing.grand_totals(summ), "rows": data})
+
+
+@api_view(["GET"])
+def ageing_download(request):
+    from api.reports import ageing
+    from api.lib.tracking import today
+
+    client_id = int_param(request.query_params.get("clientId"))
+    data = ageing.rows(client_id, _stage(request))
+    client = Client.objects.filter(id=client_id).first() if client_id else None
+    title = f"Ageing - {client.name}" if client else "Ageing - all clients"
+    name = f"Ageing_{client.code if client else 'All'}_{today():%Y%m%d}.xlsx"
+    return _xlsx(ageing.excel(data, title), name)
+
+
+@api_view(["GET"])
+def statement_pdf(request, client_id):
+    from api.reports import ageing
+    from api.lib.tracking import today
+
+    client = Client.objects.filter(id=client_id).first()
+    if not client:
+        raise ApiError("We could not find that client.", 404)
+    pdf = ageing.statement_pdf(client, ageing.rows(client.id, _stage(request)))
+    resp = HttpResponse(pdf, content_type="application/pdf")
+    resp["Content-Disposition"] = f'attachment; filename="Statement_{client.code}_{today():%Y%m%d}.pdf"'
+    return resp
+
+
+class StatementSendBody(serializers.Serializer):
+    clientIds = serializers.ListField(child=serializers.IntegerField(), allow_empty=False)
+
+
+@api_view(["POST"])
+def statements_send(request):
+    from api.reports import ageing
+
+    body = parse(StatementSendBody, request.data)
+    return Response({"results": ageing.send_statements(set(body["clientIds"]), request.user)})

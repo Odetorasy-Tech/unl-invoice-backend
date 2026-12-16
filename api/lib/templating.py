@@ -72,6 +72,17 @@ PLACEHOLDERS = {
         "senderPosition": "Position of the person sending",
         "companyName": "Your company name",
     },
+    "STATEMENT": {
+        "clientName": "Client name",
+        "clientCode": "Client code",
+        "asOf": "Today's date",
+        "totalOutstanding": "Total outstanding per currency, e.g. USD 12,000.00; NGN 3,500,000.00",
+        "totalOverdue": "Overdue part per currency",
+        "count": "Number of invoices on the statement",
+        "senderName": "Name of the person sending",
+        "senderPosition": "Position of the person sending",
+        "companyName": "Your company name",
+    },
 }
 
 
@@ -86,6 +97,9 @@ def render(text: str, values: dict) -> str:
         return m.group(0)
 
     return PLACEHOLDER.sub(sub, text or "")
+
+
+PLACEHOLDERS["PROFORMA"] = PLACEHOLDERS["INVOICE"]  # pro formas offer the same placeholders
 
 
 def unknown_placeholders(text: str, document_type: str):

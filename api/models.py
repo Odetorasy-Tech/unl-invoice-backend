@@ -269,7 +269,17 @@ class DocumentColumns(models.Model):
 # --------------------------------------------------------------------------
 
 
+class RealInvoiceManager(models.Manager):
+    """Invoice.objects leaves out pro formas, so reports, SAP, tracking and payments never see them."""
+
+    def get_queryset(self):
+        return super().get_queryset().filter(is_proforma=False)
+
+
 class Invoice(Unmanaged):
+    objects = RealInvoiceManager()
+    all_objects = models.Manager()  # invoices and pro formas
+
     id = models.AutoField(primary_key=True)
     invoice_number = models.TextField(unique=True)
     invoice_date = models.TextField()
@@ -312,6 +322,9 @@ class Invoice(Unmanaged):
     sap_invoice_number = models.TextField(null=True, blank=True)
     paid = models.BooleanField(default=False)
     payment_advice_number = models.TextField(null=True, blank=True)
+    # pro forma: no bank details, own numbering (UNL<code>PF...), kept out of SAP/reports/tracking.
+    # Column added by migration 0014 (RunSQL).
+    is_proforma = models.BooleanField(default=False)
     created_at = models.DateTimeField(default=timezone.now)
     updated_at = models.DateTimeField(null=True, blank=True)
 
@@ -653,13 +666,16 @@ class ClientEmailSettings(models.Model):
     to_emails = models.JSONField(default=list)
     cc_emails = models.JSONField(default=list)
     reminders_enabled = models.BooleanField(default=True)  # migration 0002
+    # statements of account / ageing (vendor services); empty = use to_emails (migration 0015)
+    statement_to_emails = models.JSONField(default=list, blank=True)
+    statement_cc_emails = models.JSONField(default=list, blank=True)
     updated_at = models.DateTimeField(null=True, blank=True)
 
     class Meta:
         db_table = "client_email_settings"
 
 
-DOCUMENT_TYPES = ["INVOICE", "LOCATION_INVOICE", "WCC", "REMINDER"]
+DOCUMENT_TYPES = ["INVOICE", "PROFORMA", "LOCATION_INVOICE", "WCC", "REMINDER", "STATEMENT"]
 
 
 class EmailTemplate(models.Model):
@@ -888,3 +904,88 @@ class ClientReportSettings(models.Model):
 
     class Meta:
         db_table = "client_report_settings"
+
+
+# --------------------------------------------------------------------------
+# Service entries (SE): WCC -> SE -> invoice
+# --------------------------------------------------------------------------
+
+
+class ServiceEntry(models.Model):
+    """
+    A service entry raised from a WCC. One WCC can give several SEs; one SE can
+    be billed by one or more invoices (e.g. a USD/NGN split), each invoice has at
+    most one SE. Invoices are linked by their se_number text (normalised), so
+    existing invoices link without changes.
+    The SEs of a WCC may add up to more than the WCC: the excess can be applied
+    to another WCC later (WccExcessApplication).
+    """
+
+    id = models.AutoField(primary_key=True)
+    se_number = models.CharField(max_length=60, unique=True)  # stored trimmed and upper-case
+    client_id = models.IntegerField(null=True, blank=True, db_index=True)
+    wcc_id = models.IntegerField(null=True, blank=True, db_index=True)
+    po_number = models.TextField(blank=True, default="")
+    amount_usd = models.DecimalField(max_digits=20, decimal_places=2, null=True, blank=True)
+    amount_ngn = models.DecimalField(max_digits=20, decimal_places=2, null=True, blank=True)
+    se_date = models.DateField(null=True, blank=True)
+    notes = models.TextField(blank=True, default="")
+    created_at = models.DateTimeField(default=timezone.now)
+    updated_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        db_table = "service_entries"
+
+
+class WccExcessApplication(models.Model):
+    """Part of one WCC's SE excess used to knock out (cover) another WCC."""
+
+    id = models.AutoField(primary_key=True)
+    from_wcc_id = models.IntegerField(db_index=True)
+    to_wcc_id = models.IntegerField(db_index=True)
+    currency = models.CharField(max_length=3)  # USD | NGN
+    amount = models.DecimalField(max_digits=20, decimal_places=2)
+    note = models.TextField(blank=True, default="")
+    created_by_user_id = models.TextField(blank=True, default="")
+    created_at = models.DateTimeField(default=timezone.now)
+
+    class Meta:
+        db_table = "wcc_excess_applications"
+
+
+# --------------------------------------------------------------------------
+# Offline tracker upload (the supervisor's Excel trackers)
+# --------------------------------------------------------------------------
+
+
+class TrackerImport(models.Model):
+    id = models.AutoField(primary_key=True)
+    filename = models.CharField(max_length=255)
+    uploaded_by_user_id = models.TextField(blank=True, default="")
+    counts = models.JSONField(default=dict, blank=True)
+    created_at = models.DateTimeField(default=timezone.now)
+
+    class Meta:
+        db_table = "tracker_imports"
+
+
+class TrackerRow(models.Model):
+    """One row of an uploaded tracker sheet, kept as-is so it can be shown next to the app."""
+
+    id = models.AutoField(primary_key=True)
+    tracker_import_id = models.IntegerField(db_index=True)
+    kind = models.CharField(max_length=10, db_index=True)  # OUT_INV, SENT_INV, OUT_WCC, SENT_WCC, PAID, BH_OUT, BH_PAID
+    sheet_name = models.CharField(max_length=100)
+    row_number = models.IntegerField()
+    customer = models.CharField(max_length=200, blank=True, default="")
+    customer_key = models.CharField(max_length=200, blank=True, default="", db_index=True)
+    month_of_service = models.CharField(max_length=60, blank=True, default="")
+    service_type = models.CharField(max_length=300, blank=True, default="")
+    rig = models.CharField(max_length=100, blank=True, default="")
+    invoice_numbers = models.TextField(blank=True, default="")
+    matched = models.TextField(blank=True, default="")  # "INVOICE:12, LOCATION_INVOICE:4"
+    data = models.JSONField(default=dict, blank=True)
+    created_at = models.DateTimeField(default=timezone.now)
+
+    class Meta:
+        db_table = "tracker_rows"

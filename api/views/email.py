@@ -105,6 +105,9 @@ class ClientEmailBody(serializers.Serializer):
     toEmails = _emails()
     ccEmails = _emails()
     remindersEnabled = serializers.BooleanField(required=False)
+    # statements / ageing go to vendor services, which can differ from the invoice addresses
+    statementToEmails = _emails()
+    statementCcEmails = _emails()
 
 
 @api_view(["GET", "PUT"])
@@ -122,6 +125,10 @@ def client_email_settings(request, client_id):
             obj.cc_emails = de.clean_emails(body["ccEmails"])
         if "remindersEnabled" in body:
             obj.reminders_enabled = body["remindersEnabled"]
+        if "statementToEmails" in body:
+            obj.statement_to_emails = de.clean_emails(body["statementToEmails"])
+        if "statementCcEmails" in body:
+            obj.statement_cc_emails = de.clean_emails(body["statementCcEmails"])
         obj.updated_at = timezone.now()
         obj.save()
     return Response(
@@ -130,6 +137,8 @@ def client_email_settings(request, client_id):
             "toEmails": obj.to_emails if obj else [],
             "ccEmails": obj.cc_emails if obj else [],
             "remindersEnabled": obj.reminders_enabled if obj else True,
+            "statementToEmails": obj.statement_to_emails if obj else [],
+            "statementCcEmails": obj.statement_cc_emails if obj else [],
         }
     )
 

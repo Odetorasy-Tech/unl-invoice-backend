@@ -268,12 +268,13 @@ def invoice_pdf(invoice, client, users=(), signature_bytes=None) -> bytes:
     has_markup = Decimal(str(markup)) > 0
     line_items = invoice.get("lineItems") or []
     snapshot = invoice.get("bankAccountSnapshot") or {}
+    proforma = bool(invoice.get("isProforma"))
 
     doc = Doc("portrait", "a4")
     y = max(15 + 30, 45)
     doc.set_font("times", "bold")
     doc.set_font_size(14)
-    doc.text("INVOICE", PAGE_WIDTH / 2, y, "center")
+    doc.text("PRO FORMA INVOICE" if proforma else "INVOICE", PAGE_WIDTH / 2, y, "center")
     y += 10
 
     top = y
@@ -366,7 +367,13 @@ def invoice_pdf(invoice, client, users=(), signature_bytes=None) -> bytes:
         },
     ) + 10
 
-    y = _bank_block(doc, snapshot, y, layout)
+    if proforma:  # no bank details on a pro forma
+        doc.set_font("helvetica", "italic")
+        doc.set_font_size(9)
+        doc.text("This is a pro forma invoice and is not a demand for payment.", MARGIN_X, y)
+        y += 6
+    else:
+        y = _bank_block(doc, snapshot, y, layout)
 
     y = ensure_space(doc, y, 48, layout)
     y += 8
