@@ -294,6 +294,9 @@ class Invoice(Unmanaged):
     contract_no = models.TextField(null=True, blank=True)
     currency = models.CharField(max_length=3)
     markup_percent = models.DecimalField(max_digits=5, decimal_places=2, default=10)
+    # a set markup value instead of a percentage (markup_percent then holds what it works out to).
+    # Column added by migration 0017 (RunSQL).
+    markup_amount = models.DecimalField(max_digits=20, decimal_places=2, null=True, blank=True)
     line_items = models.JSONField(default=list)
     sub_total_a = models.DecimalField(max_digits=20, decimal_places=4)
     service_charge = models.DecimalField(max_digits=20, decimal_places=4)

@@ -114,19 +114,23 @@ def calc_splits(sub_total, splits):
 # ---------------------------------------------------------------- general invoices
 
 
-def calc_invoice_totals(line_items, markup_percent, apply_vat_on_subtotal):
+def calc_invoice_totals(line_items, markup_percent, apply_vat_on_subtotal, markup_amount=None):
     """
     Same rules as invoices.ts calcTotals():
       subTotalA = sum(qty x rate)
-      serviceCharge = subTotalA x markup% (2dp)
+      serviceCharge = subTotalA x markup% (2dp), or the fixed markup amount when one is given
       subTotalB = subTotalA + serviceCharge
       VAT = 7.5% of serviceCharge when there is a markup;
             7.5% of subTotalA when markup is 0 and applyVatOnSubtotal;
             otherwise 0.
     """
-    markup = D(markup_percent)
     sub_a = sum((D(i["qty"]) * D(i["rate"]) for i in line_items), Decimal(0))
-    service = round2(sub_a * (markup / HUNDRED))
+    if markup_amount is not None and D(markup_amount) > 0:  # a set value, not a percentage
+        service = round2(D(markup_amount))
+        markup = effective_markup_percent(service, sub_a)
+    else:
+        markup = D(markup_percent)
+        service = round2(sub_a * (markup / HUNDRED))
     sub_b = sub_a + service
     if markup > 0:
         vat = round2(service * VAT_RATE)
@@ -134,7 +138,16 @@ def calc_invoice_totals(line_items, markup_percent, apply_vat_on_subtotal):
         vat = round2(sub_a * VAT_RATE)
     else:
         vat = Decimal(0)
-    return {"subTotalA": sub_a, "serviceCharge": service, "subTotalB": sub_b, "vat": vat, "total": sub_b + vat}
+    return {"subTotalA": sub_a, "serviceCharge": service, "subTotalB": sub_b, "vat": vat, "total": sub_b + vat,
+            "markupPercent": markup}
+
+
+def effective_markup_percent(service, sub_a):
+    """The percentage a fixed markup works out to (kept in markup_percent, max 999.99; at least 0.01)."""
+    if sub_a <= 0:
+        return Decimal("0.01")
+    pct = (D(service) / D(sub_a) * HUNDRED).quantize(Decimal("0.01"))
+    return min(max(pct, Decimal("0.01")), Decimal("999.99"))
 
 
 def to_json_numbers(obj):

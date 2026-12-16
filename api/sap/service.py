@@ -138,7 +138,7 @@ def invoice_shape(inv: Invoice) -> str:
     'reimbursement'- the reimbursement invoice of a pair, no markup ("Reimbursement for ...")
     'service'      - a service we provide directly, no reimbursement, no markup
     """
-    if (inv.markup_percent or 0) > 0:
+    if (inv.markup_percent or 0) > 0 or (getattr(inv, "service_charge", 0) or 0) > 0:
         return "with_markup"
     text = _line_text(inv)
     if text.startswith("MARKUP ON"):

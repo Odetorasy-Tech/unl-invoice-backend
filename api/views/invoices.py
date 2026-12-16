@@ -53,6 +53,9 @@ class InvoiceBody(serializers.Serializer):
     contractNo = Nullable.str()
     currency = serializers.ChoiceField(choices=["NGN", "USD"])
     markupPercent = serializers.FloatField(required=False, min_value=0, max_value=100)
+    markupAmount = serializers.DecimalField(  # set value instead of a percentage
+        max_digits=20, decimal_places=2, required=False, allow_null=True, min_value=0
+    )
     applyVatOnSubtotal = serializers.BooleanField()
     lineItems = LineItemBody(many=True)
     # NEW: optional - the client's default bank for `currency` is used if omitted.
@@ -124,6 +127,7 @@ def _core_fields(body, line_items, markup):
         "contract_no": body.get("contractNo"),
         "currency": body["currency"],
         "markup_percent": markup,
+        "markup_amount": body.get("markupAmount") or None,
         "apply_vat_on_subtotal": body["applyVatOnSubtotal"],
         "line_items": line_items,
     }
@@ -195,9 +199,10 @@ def create_invoices(body, user) -> list:
     if not Client.objects.filter(id=body["clientId"]).exists():
         raise ApiError("Unknown client", 400)
 
-    markup = D(body.get("markupPercent", 10))
     line_items = _line_items(body)
-    t = calc_invoice_totals(line_items, markup, body["applyVatOnSubtotal"])
+    t = calc_invoice_totals(line_items, D(body.get("markupPercent", 10)), body["applyVatOnSubtotal"],
+                            body.get("markupAmount"))
+    markup = t["markupPercent"]
     prepared = resolve_prepared_by(user, body.get("preparedBy"))
     proforma = bool(body.get("isProforma"))
     core = {
@@ -316,9 +321,10 @@ def invoice_item(request, invoice_id):
             400,
         )
 
-    markup = D(body.get("markupPercent", 10))
     line_items = _line_items(body)
-    t = calc_invoice_totals(line_items, markup, body["applyVatOnSubtotal"])
+    t = calc_invoice_totals(line_items, D(body.get("markupPercent", 10)), body["applyVatOnSubtotal"],
+                            body.get("markupAmount"))
+    markup = t["markupPercent"]
     factor = D(inv.split_percent) / HUNDRED if inv.is_split and inv.split_percent is not None else D(1)
 
     for k, v in _core_fields(body, line_items, markup).items():

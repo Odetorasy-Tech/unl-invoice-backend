@@ -321,7 +321,8 @@ def invoice_pdf(invoice, client, users=(), signature_bytes=None) -> bytes:
         )
     body.append(["", C("Sub-Total", halign="center", fontStyle="bold"), "", "", C(fmt(invoice.get("subTotalA")), **bold_r)])
     if has_markup:
-        body.append(["", C(f"{js_num(markup)}% Service Charge", fontStyle="bold"), "", "", C(fmt(invoice.get("serviceCharge")), **bold_r)])
+        label = "Service Charge" if invoice.get("markupAmount") else f"{js_num(markup)}% Service Charge"
+        body.append(["", C(label, fontStyle="bold"), "", "", C(fmt(invoice.get("serviceCharge")), **bold_r)])
         body.append(["", C("Sub Total B", halign="center", fontStyle="bold"), "", "", C(fmt(invoice.get("subTotalB")), **bold_r)])
     if invoice.get("isSplit") and invoice.get("splitPercent") is not None:
         body.append(["", "", "", "", ""])
