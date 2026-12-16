@@ -52,7 +52,7 @@ class InvoiceBody(serializers.Serializer):
     period = serializers.CharField(allow_blank=True)
     contractNo = Nullable.str()
     currency = serializers.ChoiceField(choices=["NGN", "USD"])
-    markupPercent = serializers.FloatField(required=False)
+    markupPercent = serializers.FloatField(required=False, min_value=0, max_value=100)
     applyVatOnSubtotal = serializers.BooleanField()
     lineItems = LineItemBody(many=True)
     # NEW: optional - the client's default bank for `currency` is used if omitted.
