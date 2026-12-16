@@ -19,9 +19,12 @@ from cryptography.fernet import Fernet, InvalidToken
 from django.conf import settings
 from django.utils import timezone
 
-SCOPES = "offline_access openid email profile https://graph.microsoft.com/User.Read https://graph.microsoft.com/Mail.Send"
-if settings.MS_GRAPH_LARGE_FILES:  # drafts for big attachments
-    SCOPES += " https://graph.microsoft.com/Mail.ReadWrite"
+# Mail.ReadWrite lets big emails go as draft + chunked upload (over ~2.8 MB of files).
+SCOPES = ("offline_access openid email profile https://graph.microsoft.com/User.Read "
+          "https://graph.microsoft.com/Mail.Send https://graph.microsoft.com/Mail.ReadWrite")
+# Refreshing with .default returns whatever the user actually consented to, so an
+# older connection (Mail.Send only) keeps working until it is reconnected.
+REFRESH_SCOPES = "offline_access https://graph.microsoft.com/.default"
 STATE_TTL = 15 * 60
 _cache = {"token": None, "expires": 0.0}
 
@@ -100,7 +103,7 @@ def _token_request(fields: dict) -> dict:
         {
             "client_id": settings.MS_CLIENT_ID,
             "client_secret": settings.MS_CLIENT_SECRET,
-            "scope": SCOPES,
+            "scope": REFRESH_SCOPES if fields.get("grant_type") == "refresh_token" else SCOPES,
             **fields,
         }
     ).encode()

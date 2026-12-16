@@ -241,8 +241,8 @@ def _graph(msg: EmailMessage, token: str, mailbox_url: str):
     Normal case: one sendMail call (needs only Mail.Send), attachments inline.
     That works while the whole request stays under 4 MB (about 2.8 MB of files).
     Bigger emails need a draft + upload sessions, which Microsoft only allows
-    with Mail.ReadWrite. Without it (MS_GRAPH_LARGE_FILES=false, the default)
-    a big email raises, and the backup provider (e.g. Turbify) sends it.
+    with Mail.ReadWrite (always requested now; an old connection must be redone).
+    If that permission is missing, a big email raises a "reconnect Outlook" error.
     """
     auth = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
     html = msg.get_body(preferencelist=("html", "plain"))
@@ -276,15 +276,18 @@ def _graph(msg: EmailMessage, token: str, mailbox_url: str):
         _http("POST", f"{mailbox_url}/sendMail", payload, auth)
         return
 
-    if not settings.MS_GRAPH_LARGE_FILES:
-        mb = sum(len(d) for _, _, d in files) / 1024 / 1024
-        raise RuntimeError(
-            f"Attachments ({mb:.1f} MB) are too big for Outlook sending (about 2.8 MB max without "
-            "the Mail.ReadWrite permission)"
-        )
-
     # Large: draft -> attachments (big ones in chunks) -> send. Needs Mail.ReadWrite.
-    _, created = _http("POST", f"{mailbox_url}/messages", json.dumps(message).encode(), auth)
+    try:
+        _, created = _http("POST", f"{mailbox_url}/messages", json.dumps(message).encode(), auth)
+    except RuntimeError as exc:
+        if "Graph 403" in str(exc) or "Graph 401" in str(exc) or "denied" in str(exc).lower():
+            mb = sum(len(d) for _, _, d in files) / 1024 / 1024
+            raise RuntimeError(
+                f"Attachments ({mb:.1f} MB) need the Mail.ReadWrite permission. It is added in Azure, but this "
+                "Outlook connection was made before it. Go to Settings -> Email, click Reconnect, and accept the "
+                "new permission."
+            ) from exc
+        raise
     base = f"{mailbox_url}/messages/{urllib.parse.quote(created['id'], safe='')}"
     for name, ctype, data in files:
         if len(data) <= SMALL:
