@@ -241,8 +241,8 @@ def _graph(msg: EmailMessage, token: str, mailbox_url: str):
     Normal case: one sendMail call (needs only Mail.Send), attachments inline.
     That works while the whole request stays under 4 MB (about 2.8 MB of files).
     Bigger emails need a draft + upload sessions, which Microsoft only allows
-    with Mail.ReadWrite (always requested now; an old connection must be redone).
-    If that permission is missing, a big email raises a "reconnect Outlook" error.
+    with Mail.ReadWrite (MS_GRAPH_LARGE_FILES=true, after admin approval and a
+    Reconnect). Otherwise a big email raises, and the fallback provider is tried.
     """
     auth = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
     html = msg.get_body(preferencelist=("html", "plain"))
@@ -276,12 +276,18 @@ def _graph(msg: EmailMessage, token: str, mailbox_url: str):
         _http("POST", f"{mailbox_url}/sendMail", payload, auth)
         return
 
+    mb = sum(len(d) for _, _, d in files) / 1024 / 1024
+    if not settings.MS_GRAPH_LARGE_FILES:
+        raise RuntimeError(
+            f"Attachments ({mb:.1f} MB) are too big for Outlook (about 2.8 MB max). Shrink the files, "
+            "or set a fallback provider (e.g. Turbify) in Settings -> Email."
+        )
+
     # Large: draft -> attachments (big ones in chunks) -> send. Needs Mail.ReadWrite.
     try:
         _, created = _http("POST", f"{mailbox_url}/messages", json.dumps(message).encode(), auth)
     except RuntimeError as exc:
         if "Graph 403" in str(exc) or "Graph 401" in str(exc) or "denied" in str(exc).lower():
-            mb = sum(len(d) for _, _, d in files) / 1024 / 1024
             raise RuntimeError(
                 f"Attachments ({mb:.1f} MB) need the Mail.ReadWrite permission. It is added in Azure, but this "
                 "Outlook connection was made before it. Go to Settings -> Email, click Reconnect, and accept the "

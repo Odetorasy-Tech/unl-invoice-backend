@@ -10,6 +10,7 @@ the original; the original upload is kept in S3 untouched.
 import logging
 import os
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone as dt_timezone
 
 from django.db import close_old_connections, transaction
 from django.utils import timezone
@@ -20,6 +21,27 @@ from .pdf_optimize import pdf_filename, to_small_pdf
 log = logging.getLogger(__name__)
 _pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="docopt")
 MAX_INPUT = 60 * 1024 * 1024  # leave anything bigger alone
+# Documents shrunk before this time used the old lossless-only level (pictures untouched).
+# They are shrunk again the next time they are emailed or downloaded, or by compress_documents.
+LEVEL_SINCE = datetime(2026, 12, 16, 13, 0, tzinfo=dt_timezone.utc)
+
+
+def needs_work(doc) -> bool:
+    return not doc.optimized_at or doc.optimized_at < LEVEL_SINCE
+
+
+def ensure_small(model, docs):
+    """Shrinks (now, in this request) any of these documents still at the old level. Returns fresh rows."""
+    stale = [d.id for d in docs if needs_work(d)]
+    for doc_id in stale:
+        try:
+            process(model, doc_id)
+        except Exception:  # noqa: BLE001 - the file still goes out as it is
+            log.exception("Document %s %s could not be shrunk before sending", model.__name__, doc_id)
+    if not stale:
+        return list(docs)
+    fresh = {d.id: d for d in model.objects.filter(id__in=[d.id for d in docs])}
+    return [fresh.get(d.id, d) for d in docs]
 
 
 def process(model, doc_id) -> dict:
@@ -27,7 +49,7 @@ def process(model, doc_id) -> dict:
     doc = model.objects.filter(id=doc_id).first()
     if not doc:
         return {"id": doc_id, "status": "missing"}
-    if doc.optimized_at:
+    if not needs_work(doc):
         return {"id": doc_id, "status": "done-before"}
     key = storage.private_key(doc.object_path)
     try:
@@ -66,7 +88,9 @@ def process(model, doc_id) -> dict:
     if len(pdf) < len(data):
         storage.s3().put_object(Bucket=storage.settings.S3_BUCKET, Key=key, Body=pdf, ContentType="application/pdf")
     model.objects.filter(id=doc_id).update(
-        optimized_at=timezone.now(), original_size=len(data), final_size=min(len(pdf), len(data))
+        optimized_at=timezone.now(),
+        original_size=doc.original_size or len(data),  # keep the size of the very first upload
+        final_size=min(len(pdf), len(data)),
     )
     return {"id": doc_id, "status": "shrunk", "before": len(data), "after": min(len(pdf), len(data))}
 

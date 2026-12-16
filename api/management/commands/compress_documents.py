@@ -8,12 +8,14 @@ documents are skipped.
 """
 from django.core.management.base import BaseCommand
 
-from api.lib.doc_processing import process
+from django.db.models import Q
+
+from api.lib.doc_processing import LEVEL_SINCE, process
 from api.models import DebitNoteDocument, InvoiceDocument, LocationInvoiceDocument, WccDocument
 
 
 class Command(BaseCommand):
-    help = "Shrink PDFs and turn other uploads into PDFs (lossless)"
+    help = "Shrink PDFs (pictures to 150 dpi) and turn other uploads into PDFs"
 
     def add_arguments(self, parser):
         parser.add_argument("--limit", type=int, default=0, help="Stop after this many documents (0 = all)")
@@ -21,7 +23,7 @@ class Command(BaseCommand):
     def handle(self, *args, **o):
         done = saved = 0
         for model in (InvoiceDocument, LocationInvoiceDocument, DebitNoteDocument, WccDocument):
-            for doc_id in model.objects.filter(optimized_at__isnull=True).order_by("id").values_list("id", flat=True):
+            for doc_id in model.objects.filter(Q(optimized_at__isnull=True) | Q(optimized_at__lt=LEVEL_SINCE)).order_by("id").values_list("id", flat=True):
                 if o["limit"] and done >= o["limit"]:
                     break
                 try:

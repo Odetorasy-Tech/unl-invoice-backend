@@ -105,9 +105,10 @@ def client_dict(client: Client):
 
 
 def supporting(model, **filters):
-    return [
-        (d.filename, d.content_type, d.object_path) for d in model.objects.filter(**filters).order_by("sort_order")
-    ]
+    from api.lib.doc_processing import ensure_small
+
+    docs = ensure_small(model, list(model.objects.filter(**filters).order_by("sort_order")))
+    return [(d.filename, d.content_type, d.object_path) for d in docs]
 
 
 def get_template(document_type, client_id):

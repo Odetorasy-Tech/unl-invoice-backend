@@ -19,9 +19,11 @@ from cryptography.fernet import Fernet, InvalidToken
 from django.conf import settings
 from django.utils import timezone
 
+SCOPES = "offline_access openid email profile https://graph.microsoft.com/User.Read https://graph.microsoft.com/Mail.Send"
 # Mail.ReadWrite lets big emails go as draft + chunked upload (over ~2.8 MB of files).
-SCOPES = ("offline_access openid email profile https://graph.microsoft.com/User.Read "
-          "https://graph.microsoft.com/Mail.Send https://graph.microsoft.com/Mail.ReadWrite")
+# Only asked for when MS_GRAPH_LARGE_FILES=true: in many companies it needs admin approval.
+if settings.MS_GRAPH_LARGE_FILES:
+    SCOPES += " https://graph.microsoft.com/Mail.ReadWrite"
 # Refreshing with .default returns whatever the user actually consented to, so an
 # older connection (Mail.Send only) keeps working until it is reconnected.
 REFRESH_SCOPES = "offline_access https://graph.microsoft.com/.default"

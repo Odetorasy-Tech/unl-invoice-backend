@@ -1,8 +1,11 @@
 """
-Lossless shrinking of PDFs, and turning other uploads into PDF first.
+Shrinking PDFs, and turning other uploads into PDF first.
 
-Nothing here lowers quality: no image downsampling, no JPEG re-encoding.
-What it does:
+Pictures (scans, photos) are shrunk like iLovePDF's "recommended" level:
+anything sharper than PDF_IMAGE_DPI (default 150 dpi, still clear to read and
+print) is resized to it and saved as JPEG at PDF_JPEG_QUALITY (default 75).
+Text and lines are never touched. Set PDF_IMAGE_DPI=0 to keep pictures as they are.
+Then, without any loss:
   - recompresses every Flate stream at the highest level
   - packs objects into compressed object streams
   - drops data that is never shown: page thumbnails, editor-private data
@@ -126,6 +129,91 @@ def _shrink_images(pdf: pikepdf.Pdf):
                     xobj.write(better, filter=pikepdf.Name.DCTDecode)
 
 
+IMAGE_DPI = int(os.environ.get("PDF_IMAGE_DPI", "150") or 0)
+JPEG_QUALITY = int(os.environ.get("PDF_JPEG_QUALITY", "75") or 75)
+
+
+def _colour_ok(xobj) -> bool:
+    """RGB, grey, or palette pictures (not CMYK, not 1-bit masks)."""
+    if xobj.get("/ImageMask"):
+        return False
+    cs = xobj.get("/ColorSpace")
+    if cs in ("/DeviceRGB", "/DeviceGray"):
+        return True
+    if isinstance(cs, pikepdf.Array) and len(cs) >= 2:
+        if cs[0] == "/ICCBased":
+            return int(cs[1].get("/N", 0)) in (1, 3)
+        if cs[0] == "/Indexed":
+            return True
+    return False
+
+
+def _page_images(page_obj):
+    """Every picture on a page, including ones inside form XObjects (some scanners nest them)."""
+    stack, seen = [page_obj], set()
+    while stack:
+        holder = stack.pop()
+        res = holder.get("/Resources")
+        xobjects = res.get("/XObject") if res is not None else None
+        if xobjects is None:
+            continue
+        for name in list(xobjects.keys()):
+            x = xobjects[name]
+            if not isinstance(x, pikepdf.Stream) or x.objgen in seen:
+                continue
+            seen.add(x.objgen)
+            if x.get("/Subtype") == "/Image":
+                yield x
+            elif x.get("/Subtype") == "/Form":
+                stack.append(x)
+
+
+def _downsample_images(pdf: pikepdf.Pdf):
+    """Resize pictures above IMAGE_DPI and save them as JPEG, when that makes them smaller."""
+    if IMAGE_DPI <= 0:
+        return
+    from PIL import Image
+
+    done = set()
+    for page in pdf.pages:
+        box = [float(x) for x in page.mediabox]
+        page_w, page_h = abs(box[2] - box[0]) / 72, abs(box[3] - box[1]) / 72
+        if page_w <= 0 or page_h <= 0:
+            continue
+        for xobj in _page_images(page.obj):
+            if xobj.objgen in done or not _colour_ok(xobj):
+                continue
+            done.add(xobj.objgen)
+            try:
+                w, h = int(xobj.Width), int(xobj.Height)
+                if int(xobj.get("/BitsPerComponent", 8)) != 8 or w * h < 200_000:
+                    continue  # tiny pictures and logos: not worth it
+                # sharpness if the picture covered the page (scans do); smaller pictures look sharper than this
+                dpi = max(max(w, h) / max(page_w, page_h), min(w, h) / min(page_w, page_h))
+                scale = min(1.0, IMAGE_DPI / dpi) if dpi > IMAGE_DPI * 1.1 else 1.0
+                if scale == 1.0 and xobj.get("/Filter") == "/DCTDecode":
+                    continue  # already a JPEG at a sensible size
+                img = pikepdf.PdfImage(xobj).as_pil_image()
+                grey = img.mode in ("L", "LA", "1")
+                img = img.convert("L" if grey else "RGB")
+                if scale < 1.0:
+                    img = img.resize((max(1, round(w * scale)), max(1, round(h * scale))), Image.LANCZOS)
+                buf = io.BytesIO()
+                img.save(buf, "JPEG", quality=JPEG_QUALITY, optimize=True, progressive=True)
+                new = buf.getvalue()
+                if len(new) >= len(xobj.read_raw_bytes()) * 0.9:
+                    continue
+                xobj.write(new, filter=pikepdf.Name.DCTDecode)
+                xobj.Width, xobj.Height = img.size
+                xobj.ColorSpace = pikepdf.Name.DeviceGray if grey else pikepdf.Name.DeviceRGB
+                xobj.BitsPerComponent = 8
+                for k in ("/DecodeParms", "/Decode"):
+                    if k in xobj:
+                        del xobj[k]
+            except Exception as exc:  # noqa: BLE001 - leave that picture as it was
+                log.info("picture skipped: %s", exc)
+
+
 def _drop_hidden_data(pdf: pikepdf.Pdf):
     if "/PieceInfo" in pdf.Root:
         del pdf.Root["/PieceInfo"]
@@ -136,13 +224,14 @@ def _drop_hidden_data(pdf: pikepdf.Pdf):
 
 
 def optimize_pdf(data: bytes) -> bytes:
-    """Returns a smaller, identical-looking PDF, or the original if nothing was gained."""
+    """Returns a smaller PDF (pictures resized to IMAGE_DPI), or the original if nothing was gained."""
     try:
         with pikepdf.open(io.BytesIO(data)) as pdf:
             if pdf.is_encrypted:
                 return data
             pages = len(pdf.pages)
             _drop_hidden_data(pdf)
+            _downsample_images(pdf)
             _shrink_images(pdf)
             try:
                 pdf.remove_unreferenced_resources()
