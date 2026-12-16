@@ -1,10 +1,34 @@
 """Offline tracker upload: preview, import, and the uploaded rows next to the app's own data."""
-from rest_framework.decorators import api_view
+from django.http import HttpResponse
+from rest_framework.decorators import api_view, parser_classes
+from rest_framework.parsers import FormParser, MultiPartParser
 from rest_framework.response import Response
 
 from api.lib import tracker_import as ti
+from api.lib import tracker_schedule as sched
 from api.lib.errors import ApiError
-from api.models import DebitNote, Invoice, LocationInvoice, TrackerImport, TrackerRow
+from api.models import Client, DebitNote, Invoice, LocationInvoice, TrackerImport, TrackerRow
+
+XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+
+
+def _client_ids(source, required=True):
+    """Client ids from 'clientIds' ("3,7" or a list)."""
+    raw = source.get("clientIds") if hasattr(source, "get") else None
+    if hasattr(source, "getlist") and len(source.getlist("clientIds")) > 1:
+        raw = ",".join(source.getlist("clientIds"))
+    parts = raw if isinstance(raw, list) else str(raw or "").split(",")
+    ids = sorted({int(p) for p in (str(x).strip() for x in parts) if p.isdigit()})
+    if required and not ids:
+        raise ApiError("Pick who this tracker is for (the client) first.", 400)
+    found = set(Client.objects.filter(id__in=ids).values_list("id", flat=True))
+    if missing := [i for i in ids if i not in found]:
+        raise ApiError(f"Client {missing[0]} no longer exists. Refresh the page and pick again.", 400)
+    return ids
+
+
+def _add_missing(data) -> bool:
+    return str(data.get("addMissing", "")).strip().lower() in ("1", "true", "yes", "on")
 
 MAX_BYTES = 15 * 1024 * 1024
 
@@ -30,21 +54,43 @@ def _sheets(request):
 
 
 @api_view(["POST"])
+@parser_classes([MultiPartParser, FormParser])
 def preview(request):
+    ids = _client_ids(request.data)
     _, sheets = _sheets(request)
-    items = ti.plan(sheets)
+    items = ti.plan(sheets, ids, _add_missing(request.data))
     return Response({
         "sheets": [{"sheet": s, "kind": k, "label": ti.KIND_LABELS[k], "rows": len(r)} for s, k, r in sheets],
         "changes": sum(len(i["changes"]) for i in items),
+        "added": sum(1 for i in items for c in i["changes"] if ": added to the app" in c),
         "notFound": sorted({p for i in items for p in i["problems"]}),
         "items": [i for i in items if i["changes"]][:500],
     })
 
 
 @api_view(["POST"])
+@parser_classes([MultiPartParser, FormParser])
 def do_import(request):
+    ids = _client_ids(request.data)
     name, sheets = _sheets(request)
-    return Response(ti.apply(sheets, name, request.user))
+    return Response(ti.apply(sheets, name, request.user, ids, _add_missing(request.data)))
+
+
+@api_view(["GET"])
+def schedule(request):
+    """How many rows each schedule sheet would have, and how many the app adds."""
+    ids = _client_ids(request.query_params)
+    data = sched.build(ids)
+    return Response({"sheets": sched.summary(data), "fileName": sched.file_name(data["_clients"])})
+
+
+@api_view(["GET"])
+def schedule_download(request):
+    ids = _client_ids(request.query_params)
+    data = sched.build(ids)
+    resp = HttpResponse(sched.excel(data), content_type=XLSX)
+    resp["Content-Disposition"] = f'attachment; filename="{sched.file_name(data["_clients"])}"'
+    return resp
 
 
 def _app_status(matched: str):
@@ -68,6 +114,9 @@ def _app_status(matched: str):
 @api_view(["GET"])
 def rows(request):
     qs = TrackerRow.objects.order_by("kind", "customer", "row_number")
+    ids = _client_ids(request.query_params, required=False)
+    if ids:
+        qs = qs.filter(client_key=ti.client_key(ids))
     if kind := request.query_params.get("kind"):
         qs = qs.filter(kind=kind)
     if customer := request.query_params.get("customer"):
@@ -79,10 +128,11 @@ def rows(request):
             "month": r.month_of_service, "serviceType": r.service_type, "rig": r.rig,
             "invoiceNumbers": r.invoice_numbers, "data": r.data, "app": _app_status(r.matched),
         })
-    last = TrackerImport.objects.order_by("-id").first()
+    imports = TrackerImport.objects.order_by("-id")
+    last = next((i for i in imports[:200] if not ids or sorted(i.client_ids or []) == ids), None)
     return Response({
         "rows": data,
         "kinds": ti.KIND_LABELS,
-        "customers": sorted(set(TrackerRow.objects.values_list("customer", flat=True))),
+        "customers": sorted(set(qs.values_list("customer", flat=True))),
         "lastImport": {"filename": last.filename, "at": last.created_at.isoformat(), "counts": last.counts} if last else None,
     })

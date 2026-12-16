@@ -106,6 +106,8 @@ urlpatterns = [
     path("tracker/preview", tracker.preview),
     path("tracker/import", tracker.do_import),
     path("tracker/rows", tracker.rows),
+    path("tracker/schedule", tracker.schedule),
+    path("tracker/schedule/download", tracker.schedule_download),
     path("service-entries", service_entries.service_entries),
     path("service-entries/sync", service_entries.sync),
     path("service-entries/needs-linking", service_entries.needs_linking),

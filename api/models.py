@@ -328,6 +328,8 @@ class Invoice(Unmanaged):
     # pro forma: no bank details, own numbering (UNL<code>PF...), kept out of SAP/reports/tracking.
     # Column added by migration 0014 (RunSQL).
     is_proforma = models.BooleanField(default=False)
+    # "TRACKER" when added from an uploaded offline tracker. Column added by migration 0019 (RunSQL).
+    source = models.TextField(null=True, blank=True)
     created_at = models.DateTimeField(default=timezone.now)
     updated_at = models.DateTimeField(null=True, blank=True)
 
@@ -966,6 +968,7 @@ class TrackerImport(models.Model):
     filename = models.CharField(max_length=255)
     uploaded_by_user_id = models.TextField(blank=True, default="")
     counts = models.JSONField(default=dict, blank=True)
+    client_ids = models.JSONField(default=list, blank=True)  # who the tracker was uploaded for
     created_at = models.DateTimeField(default=timezone.now)
 
     class Meta:
@@ -982,6 +985,7 @@ class TrackerRow(models.Model):
     row_number = models.IntegerField()
     customer = models.CharField(max_length=200, blank=True, default="")
     customer_key = models.CharField(max_length=200, blank=True, default="", db_index=True)
+    client_key = models.CharField(max_length=100, blank=True, default="", db_index=True)  # "3,7": picked client ids
     month_of_service = models.CharField(max_length=60, blank=True, default="")
     service_type = models.CharField(max_length=300, blank=True, default="")
     rig = models.CharField(max_length=100, blank=True, default="")

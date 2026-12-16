@@ -86,3 +86,29 @@ def test_payment_values():
     assert ns["_is_paid_row"]("PAID", {"status": "Part paid"}) is False
     paid = sheets["PAID"][0]
     assert paid["paymentDate"] == "2026-11-20" and paid["paymentAdvice"] == "PA-77812 via Zenith"
+
+
+def test_new_invoice_from_tracker_rows():
+    import types
+    from decimal import Decimal
+
+    ns = _load()
+    ns["_client_for"] = lambda number, ids: types.SimpleNamespace(id=5, code="SNEPCO")
+    assert ns["_period"](datetime(2026, 3, 1)) == "MARCH 2026"
+    assert ns["_period"]("Mar-26") == "MARCH 2026"
+    assert ns["_month_end"]("FEBRUARY 2026") == "2026-02-28"
+
+    v, why = ns["new_invoice"]("OUT_INV", {"month": "Mar 2026", "serviceType": "Catering", "invoicedUsd": 1075,
+                                          "valueUsd": 1000, "submittedDate": datetime(2026, 4, 2)},
+                               "UNLSNEPCO260301", {5})
+    assert why is None
+    assert v["currency"] == "USD" and v["total"] == Decimal("1075") and v["vat"] == Decimal("75")
+    assert v["period"] == "MARCH 2026" and v["invoice_date"] == "2026-04-02" and v["source"] == "TRACKER"
+
+    v, _ = ns["new_invoice"]("BH_PAID", {"invoiceAmount": 1000, "markup": 100, "vat": 82.5, "gross": 1182.5,
+                                         "currency": "USD", "invoiceDate": "2026-01-31"}, "UNLBORR260101", {5})
+    assert v["service_charge"] == Decimal("100") and v["markup_percent"] == Decimal("10.00")
+    assert v["total"] == Decimal("1182.5") and v["invoice_date"] == "2026-01-31"
+
+    v, why = ns["new_invoice"]("OUT_INV", {"invoicedNgn": 5, "invoicedUsd": 5}, "UNLX260101", {5})
+    assert v is None and "both" in why
