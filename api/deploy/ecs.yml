@@ -1,0 +1,394 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Uniterm API on ECS Fargate: cluster, load balancer, task definitions
+  (api + migrate), service, logs, and the weekly scheduled jobs.
+  Network, database, bucket and ECR repo come from the "uniterm" stack
+  (scripts/setup_aws.sh). Deployed by scripts/setup_ecs.sh.
+
+Parameters:
+  VpcId: { Type: AWS::EC2::VPC::Id }
+  PublicSubnets: { Type: List<AWS::EC2::Subnet::Id> }
+  AppSecurityGroupId: { Type: AWS::EC2::SecurityGroup::Id }
+  EcrRepositoryUri: { Type: String }
+  ImageTag: { Type: String, Default: latest }
+  DbHost: { Type: String }
+  DbMasterSecretArn: { Type: String, Description: RDS-managed master secret (migrations only) }
+  AppDbSecretArn: { Type: String, Description: "uniterm/app-db secret (create_app_db_user.sh)" }
+  AppConfigSecretArn: { Type: String, Description: "uniterm/app-config secret (setup_ecs.sh)" }
+  FilesBucketName: { Type: String }
+  FrontendUrl: { Type: String, Description: "Frontend origin(s), comma separated, e.g. https://uniterm.netlify.app" }
+  CookieSameSite: { Type: String, Default: lax, AllowedValues: [lax, none], Description: "lax when the frontend proxies /api (Netlify); none when it calls the API domain directly" }
+  PublicApiBaseUrl: { Type: String, Default: "", Description: "e.g. https://api.example.com" }
+  CertificateArn: { Type: String, Default: "", Description: ACM certificate in this region for HTTPS (empty = HTTP only) }
+  EmailHostUser: { Type: String, Default: "" }
+  EmailFrom: { Type: String, Default: "" }
+  MsSender: { Type: String, Default: "", Description: "Microsoft 365 mailbox that sends (Graph option)" }
+  MsSmtpUser: { Type: String, Default: "", Description: "Microsoft 365 mailbox login (SMTP option)" }
+  MsFrom: { Type: String, Default: "", Description: "From for Microsoft, e.g. Uniterm Accounts <accounts@x.com>" }
+  MsTenantId: { Type: String, Default: "" }
+  MsClientId: { Type: String, Default: "" }
+  DesiredCount: { Type: Number, Default: 1, MinValue: 0, MaxValue: 4 }
+  Cpu: { Type: String, Default: "512", AllowedValues: ["256", "512", "1024", "2048"] }
+  Memory: { Type: String, Default: "1024", AllowedValues: ["512", "1024", "2048", "3072", "4096"] }
+  JobsEnabled: { Type: String, Default: "ENABLED", AllowedValues: [ENABLED, DISABLED] }
+
+Conditions:
+  HasCert: !Not [!Equals [!Ref CertificateArn, ""]]
+  NoCert: !Equals [!Ref CertificateArn, ""]
+
+Resources:
+  Cluster:
+    Type: AWS::ECS::Cluster
+    Properties:
+      ClusterName: !Ref AWS::StackName
+      ClusterSettings: [{ Name: containerInsights, Value: disabled }]
+
+  LogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/ecs/${AWS::StackName}"
+      RetentionInDays: 30
+
+  # ---------------------------------------------------------------- IAM
+  ExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement: [{ Effect: Allow, Principal: { Service: ecs-tasks.amazonaws.com }, Action: sts:AssumeRole }]
+      ManagedPolicyArns: [arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy]
+      Policies:
+        - PolicyName: read-secrets
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: [!Ref DbMasterSecretArn, !Ref AppDbSecretArn, !Ref AppConfigSecretArn]
+
+  TaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement: [{ Effect: Allow, Principal: { Service: ecs-tasks.amazonaws.com }, Action: sts:AssumeRole }]
+      Policies:
+        - PolicyName: app
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [s3:GetObject, s3:PutObject, s3:DeleteObject]
+                Resource: !Sub "arn:${AWS::Partition}:s3:::${FilesBucketName}/*"
+              - Effect: Allow
+                Action: s3:ListBucket
+                Resource: !Sub "arn:${AWS::Partition}:s3:::${FilesBucketName}"
+              - Effect: Allow
+                Action: [ses:SendEmail, ses:SendRawEmail]
+                Resource: "*"
+
+  SchedulerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: scheduler.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition: { StringEquals: { "aws:SourceAccount": !Ref AWS::AccountId } }
+      Policies:
+        - PolicyName: run-jobs
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: ecs:RunTask
+                Resource: !Sub "arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/${AWS::StackName}-api:*"
+              - Effect: Allow
+                Action: iam:PassRole
+                Resource: [!GetAtt ExecutionRole.Arn, !GetAtt TaskRole.Arn]
+
+  # ---------------------------------------------------------------- load balancer
+  AlbSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Public load balancer
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - { IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: 0.0.0.0/0 }
+        - { IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0 }
+
+  AppFromAlb:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref AppSecurityGroupId
+      IpProtocol: tcp
+      FromPort: 8000
+      ToPort: 8000
+      SourceSecurityGroupId: !Ref AlbSecurityGroup
+      Description: Load balancer to gunicorn
+
+  LoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: !Sub "${AWS::StackName}-alb"
+      Scheme: internet-facing
+      Subnets: !Ref PublicSubnets
+      SecurityGroups: [!Ref AlbSecurityGroup]
+      LoadBalancerAttributes:
+        - { Key: idle_timeout.timeout_seconds, Value: "120" }
+
+  TargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      VpcId: !Ref VpcId
+      Protocol: HTTP
+      Port: 8000
+      TargetType: ip
+      HealthCheckPath: /api/health
+      HealthCheckIntervalSeconds: 30
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      Matcher: { HttpCode: "200" }
+      TargetGroupAttributes:
+        - { Key: deregistration_delay.timeout_seconds, Value: "30" }
+
+  HttpListenerForward:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Condition: NoCert
+    Properties:
+      LoadBalancerArn: !Ref LoadBalancer
+      Port: 80
+      Protocol: HTTP
+      DefaultActions: [{ Type: forward, TargetGroupArn: !Ref TargetGroup }]
+
+  HttpListenerRedirect:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Condition: HasCert
+    Properties:
+      LoadBalancerArn: !Ref LoadBalancer
+      Port: 80
+      Protocol: HTTP
+      DefaultActions:
+        - Type: redirect
+          RedirectConfig: { Protocol: HTTPS, Port: "443", StatusCode: HTTP_301 }
+
+  HttpsListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Condition: HasCert
+    Properties:
+      LoadBalancerArn: !Ref LoadBalancer
+      Port: 443
+      Protocol: HTTPS
+      Certificates: [{ CertificateArn: !Ref CertificateArn }]
+      SslPolicy: ELBSecurityPolicy-TLS13-1-2-2021-06
+      DefaultActions: [{ Type: forward, TargetGroupArn: !Ref TargetGroup }]
+
+  # ---------------------------------------------------------------- tasks
+  # Both task definitions use the ":latest" tag (ImageTag). deploy.sh pushes
+  # the new image as :<git sha> and :latest, runs the migrate task, then
+  # forces a new deployment, so ECS pulls the new :latest.
+  ApiTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Sub "${AWS::StackName}-api"
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      Cpu: !Ref Cpu
+      Memory: !Ref Memory
+      RuntimePlatform: { CpuArchitecture: X86_64, OperatingSystemFamily: LINUX }
+      ExecutionRoleArn: !GetAtt ExecutionRole.Arn
+      TaskRoleArn: !GetAtt TaskRole.Arn
+      ContainerDefinitions:
+        - Name: api
+          Image: !Sub "${EcrRepositoryUri}:${ImageTag}"
+          Essential: true
+          PortMappings: [{ ContainerPort: 8000, Protocol: tcp }]
+          Environment:
+            - { Name: DJANGO_DEBUG, Value: "false" }
+            - { Name: ALLOWED_HOSTS, Value: "*" }
+            - { Name: FRONTEND_URL, Value: !Ref FrontendUrl }
+            - { Name: COOKIE_SAME_SITE, Value: !Ref CookieSameSite }
+            - { Name: AWS_REGION, Value: !Ref AWS::Region }
+            - { Name: AWS_FILES_BUCKET, Value: !Ref FilesBucketName }
+            - { Name: PUBLIC_API_BASE_URL, Value: !Ref PublicApiBaseUrl }
+            - { Name: EMAIL_BACKEND, Value: smtp }
+            - { Name: EMAIL_HOST_USER, Value: !Ref EmailHostUser }
+            - { Name: EMAIL_FROM, Value: !Ref EmailFrom }
+            - { Name: MS_SENDER, Value: !Ref MsSender }
+            - { Name: MS_SMTP_USER, Value: !Ref MsSmtpUser }
+            - { Name: MS_FROM, Value: !Ref MsFrom }
+            - { Name: MS_TENANT_ID, Value: !Ref MsTenantId }
+            - { Name: MS_CLIENT_ID, Value: !Ref MsClientId }
+            - { Name: TZ, Value: Africa/Lagos }
+          Secrets:
+            - { Name: DB_USER, ValueFrom: !Sub "${AppDbSecretArn}:username::" }
+            - { Name: DB_PASSWORD, ValueFrom: !Sub "${AppDbSecretArn}:password::" }
+            - { Name: DB_HOST, ValueFrom: !Sub "${AppDbSecretArn}:host::" }
+            - { Name: DB_PORT, ValueFrom: !Sub "${AppDbSecretArn}:port::" }
+            - { Name: DB_NAME, ValueFrom: !Sub "${AppDbSecretArn}:dbname::" }
+            - { Name: DJANGO_SECRET_KEY, ValueFrom: !Sub "${AppConfigSecretArn}:DJANGO_SECRET_KEY::" }
+            - { Name: AUTH_SECRET, ValueFrom: !Sub "${AppConfigSecretArn}:AUTH_SECRET::" }
+            - { Name: EMAIL_HOST_PASSWORD, ValueFrom: !Sub "${AppConfigSecretArn}:EMAIL_HOST_PASSWORD::" }
+            - { Name: MS_SMTP_PASSWORD, ValueFrom: !Sub "${AppConfigSecretArn}:MS_SMTP_PASSWORD::" }
+            - { Name: MS_CLIENT_SECRET, ValueFrom: !Sub "${AppConfigSecretArn}:MS_CLIENT_SECRET::" }
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref LogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: api
+
+  # Same image, logs in as the master user (owner of the tables) to run
+  # "python manage.py migrate". Started by deploy.sh before each rollout.
+  MigrateTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Sub "${AWS::StackName}-migrate"
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      Cpu: "256"
+      Memory: "512"
+      RuntimePlatform: { CpuArchitecture: X86_64, OperatingSystemFamily: LINUX }
+      ExecutionRoleArn: !GetAtt ExecutionRole.Arn
+      TaskRoleArn: !GetAtt TaskRole.Arn
+      ContainerDefinitions:
+        - Name: migrate
+          Image: !Sub "${EcrRepositoryUri}:${ImageTag}"
+          Essential: true
+          Command: ["python", "manage.py", "migrate", "--noinput"]
+          Environment:
+            - { Name: AWS_REGION, Value: !Ref AWS::Region }
+            - { Name: AWS_FILES_BUCKET, Value: !Ref FilesBucketName }
+            - { Name: DB_HOST, Value: !Ref DbHost }
+            - { Name: DB_NAME, Value: uniterm }
+          Secrets:
+            - { Name: DB_USER, ValueFrom: !Sub "${DbMasterSecretArn}:username::" }
+            - { Name: DB_PASSWORD, ValueFrom: !Sub "${DbMasterSecretArn}:password::" }
+            - { Name: DJANGO_SECRET_KEY, ValueFrom: !Sub "${AppConfigSecretArn}:DJANGO_SECRET_KEY::" }
+            - { Name: AUTH_SECRET, ValueFrom: !Sub "${AppConfigSecretArn}:AUTH_SECRET::" }
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref LogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: migrate
+
+  # The service must start after a listener exists. DependsOn cannot point at a
+  # resource that a condition may skip, so this empty handle carries the link.
+  ListenerReady:
+    Type: AWS::CloudFormation::WaitConditionHandle
+    Metadata:
+      Http: !If [NoCert, !Ref HttpListenerForward, ""]
+      Https: !If [HasCert, !Ref HttpsListener, ""]
+
+  Service:
+    Type: AWS::ECS::Service
+    DependsOn: ListenerReady
+    Properties:
+      ServiceName: !Sub "${AWS::StackName}-api"
+      Cluster: !Ref Cluster
+      LaunchType: FARGATE
+      TaskDefinition: !Ref ApiTaskDefinition
+      DesiredCount: !Ref DesiredCount
+      HealthCheckGracePeriodSeconds: 90
+      DeploymentConfiguration:
+        MinimumHealthyPercent: 100
+        MaximumPercent: 200
+        DeploymentCircuitBreaker: { Enable: true, Rollback: true }
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          # Public subnets + public IP: no NAT gateway needed to reach
+          # ECR, Secrets Manager, SMTP. Only the ALB can reach port 8000.
+          AssignPublicIp: ENABLED
+          Subnets: !Ref PublicSubnets
+          SecurityGroups: [!Ref AppSecurityGroupId]
+      LoadBalancers:
+        - { ContainerName: api, ContainerPort: 8000, TargetGroupArn: !Ref TargetGroup }
+
+  # ---------------------------------------------------------------- scheduled jobs
+  # Each job also has an on/off switch in the app (Settings -> Automations).
+  WeeklyReportSchedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: !Sub "${AWS::StackName}-weekly-report"
+      Description: Monday report on last week's invoices
+      ScheduleExpression: cron(0 7 ? * MON *)
+      ScheduleExpressionTimezone: Africa/Lagos
+      FlexibleTimeWindow: { Mode: "OFF" }
+      State: !Ref JobsEnabled
+      Target:
+        Arn: !GetAtt Cluster.Arn
+        RoleArn: !GetAtt SchedulerRole.Arn
+        EcsParameters:
+          TaskDefinitionArn: !Ref ApiTaskDefinition
+          LaunchType: FARGATE
+          TaskCount: 1
+          NetworkConfiguration:
+            AwsvpcConfiguration:
+              AssignPublicIp: ENABLED
+              Subnets: !Ref PublicSubnets
+              SecurityGroups: [!Ref AppSecurityGroupId]
+        Input: '{"containerOverrides":[{"name":"api","command":["python","manage.py","run_job","weekly-report"]}]}'
+
+  RemindersSchedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: !Sub "${AWS::StackName}-reminders"
+      Description: Overdue reminders to clients
+      ScheduleExpression: cron(0 8 ? * MON *)
+      ScheduleExpressionTimezone: Africa/Lagos
+      FlexibleTimeWindow: { Mode: "OFF" }
+      State: !Ref JobsEnabled
+      Target:
+        Arn: !GetAtt Cluster.Arn
+        RoleArn: !GetAtt SchedulerRole.Arn
+        EcsParameters:
+          TaskDefinitionArn: !Ref ApiTaskDefinition
+          LaunchType: FARGATE
+          TaskCount: 1
+          NetworkConfiguration:
+            AwsvpcConfiguration:
+              AssignPublicIp: ENABLED
+              Subnets: !Ref PublicSubnets
+              SecurityGroups: [!Ref AppSecurityGroupId]
+        Input: '{"containerOverrides":[{"name":"api","command":["python","manage.py","run_job","reminders"]}]}'
+
+  WeeklySapSchedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: !Sub "${AWS::StackName}-weekly-sap"
+      Description: Weekly SAP upload batch
+      ScheduleExpression: cron(0 15 ? * FRI *)
+      ScheduleExpressionTimezone: Africa/Lagos
+      FlexibleTimeWindow: { Mode: "OFF" }
+      State: !Ref JobsEnabled
+      Target:
+        Arn: !GetAtt Cluster.Arn
+        RoleArn: !GetAtt SchedulerRole.Arn
+        EcsParameters:
+          TaskDefinitionArn: !Ref ApiTaskDefinition
+          LaunchType: FARGATE
+          TaskCount: 1
+          NetworkConfiguration:
+            AwsvpcConfiguration:
+              AssignPublicIp: ENABLED
+              Subnets: !Ref PublicSubnets
+              SecurityGroups: [!Ref AppSecurityGroupId]
+        Input: '{"containerOverrides":[{"name":"api","command":["python","manage.py","run_job","weekly-sap"]}]}'
+
+Outputs:
+  ClusterName: { Value: !Ref Cluster }
+  ServiceName: { Value: !GetAtt Service.Name }
+  MigrateTaskFamily: { Value: !Sub "${AWS::StackName}-migrate" }
+  MigrateTaskDefinitionArn: { Value: !Ref MigrateTaskDefinition }
+  PublicSubnets: { Value: !Join [",", !Ref PublicSubnets] }
+  AppSecurityGroupId: { Value: !Ref AppSecurityGroupId }
+  EcrRepositoryUri: { Value: !Ref EcrRepositoryUri }
+  LoadBalancerDns: { Value: !GetAtt LoadBalancer.DNSName }
+  ExecutionRoleArn: { Value: !GetAtt ExecutionRole.Arn }
+  TaskRoleArn: { Value: !GetAtt TaskRole.Arn }
+  LogGroupName: { Value: !Ref LogGroup }
+  ApiUrl:
+    Value: !If [HasCert, "Point your API domain (CNAME) at LoadBalancerDns, then use https://<that domain>", !Sub "http://${LoadBalancer.DNSName}"]

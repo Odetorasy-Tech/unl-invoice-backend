@@ -499,17 +499,23 @@ def duplicates(request):
         total = D(p.get("total")) if p.get("total") not in (None, "") else None
     except Exception:  # noqa: BLE001
         total = None
-    exclude = int_param(p.get("excludeId"))
+    return Response(find_duplicates(client_id, period, total, po, currency, int_param(p.get("excludeId"))))
+
+
+def find_duplicates(client_id, period, total=None, po="", currency="", exclude=None):
+    """Invoices of this client and period with the same total, or the same PO (and currency)."""
+    period = (period or "").strip().upper()
+    po = (po or "").strip().upper()
     out = []
     for inv in Invoice.objects.filter(client_id=client_id).exclude(id=exclude or 0):
         if (inv.period or "").strip().upper() != period:
             continue
         reasons = []
-        if total is not None and abs(D(inv.total) - total) < D("0.01"):
+        if total is not None and abs(D(inv.total) - D(total)) < D("0.01"):
             reasons.append("same period and total")
         if po and (inv.po_number or "").strip().upper() == po and (not currency or inv.currency == currency):
             reasons.append("same PO and period")
         if reasons:
             out.append({"id": inv.id, "invoiceNumber": inv.invoice_number, "invoiceDate": inv.invoice_date,
                         "currency": inv.currency, "total": float(inv.total), "reason": " and ".join(reasons)})
-    return Response(out[:10])
+    return out[:10]

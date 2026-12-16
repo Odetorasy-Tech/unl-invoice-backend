@@ -1,0 +1,121 @@
+name: Deploy API
+
+# One workflow, in this order:
+#   1. makemigrations - creates missing migration files from the models and
+#      saves them to the branch (commit by github-actions[bot])
+#   2. tests
+#   3. build + push the image to ECR
+#   4. migrate        - only when api/migrations changed since the last
+#                       successful deploy (git tag "deployed-api")
+#   5. roll the ECS service onto the new image
+# Runs on every push to main, or by hand: Actions -> Deploy API -> Run workflow.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      force_migrate:
+        description: "Run migrate even if no migration files changed"
+        type: boolean
+        default: false
+
+concurrency:
+  group: deploy-api
+  cancel-in-progress: false
+
+permissions:
+  id-token: write   # GitHub OIDC -> AWS role, no stored keys
+  contents: write   # commit new migration files, move the deployed-api tag
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      AWS_REGION: af-south-1
+    services:
+      postgres:   # throwaway database so makemigrations' checks run cleanly
+        image: postgres:17
+        env:
+          POSTGRES_USER: ci
+          POSTGRES_PASSWORD: ci
+          POSTGRES_DB: ci
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U ci" --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # full history + tags, to compare with the last deploy
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip   # reuse downloaded packages until requirements.txt changes
+
+      - name: Install
+        run: pip install -r requirements.txt pytest
+
+      - name: Make migrations
+        env:
+          DATABASE_URL: postgres://ci:ci@localhost:5432/ci
+          DB_SSLMODE: disable
+          DJANGO_SECRET_KEY: ci-only-not-secret
+          AUTH_SECRET: ci-only-not-secret
+          AWS_FILES_BUCKET: ci-only
+        run: |
+          if ! python manage.py makemigrations api --noinput 2>/tmp/makemigrations_err.txt; then
+            cat /tmp/makemigrations_err.txt
+            if grep -q "Conflicting migrations" /tmp/makemigrations_err.txt; then
+              echo "::error::Two migration branches. A merge migration is needed before deploying."
+            fi
+            exit 1
+          fi
+          if [ -n "$(git status --porcelain api/migrations)" ]; then
+            git status --short api/migrations
+            git config user.name "github-actions[bot]"
+            git config user.email "41898283+github-actions[bot]@users.noreply.github.com"
+            git add api/migrations
+            git commit -m "Add migrations (auto)"
+            git push
+            echo "New migration files saved to the branch."
+          else
+            echo "No model changes."
+          fi
+
+      - name: Tests
+        run: pytest -q tests
+
+      - name: Need migrate?
+        id: mig
+        run: |
+          if [ "${{ inputs.force_migrate }}" = "true" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"; echo "Forced."; exit 0
+          fi
+          if ! git rev-parse -q --verify refs/tags/deployed-api >/dev/null; then
+            echo "run=true" >> "$GITHUB_OUTPUT"; echo "First deploy with this workflow: migrate runs."; exit 0
+          fi
+          if git diff --quiet deployed-api HEAD -- api/migrations; then
+            echo "run=false" >> "$GITHUB_OUTPUT"; echo "No migration changes since the last deploy: migrate skipped."
+          else
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            git diff --name-only deployed-api HEAD -- api/migrations
+          fi
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - uses: docker/setup-buildx-action@v3   # needed for the ECR layer cache
+
+      - name: Build, push, migrate (if needed), roll out
+        env:
+          BUILDX_CACHE: "1"
+          SKIP_MIGRATE: ${{ steps.mig.outputs.run == 'true' && '0' || '1' }}
+        run: bash scripts/deploy.sh
+
+      - name: Mark this commit as deployed
+        run: |
+          git tag -f deployed-api HEAD
+          git push -f origin refs/tags/deployed-api

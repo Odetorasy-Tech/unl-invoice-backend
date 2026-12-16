@@ -1,0 +1,24 @@
+# Copy to ~/.config/rclone/rclone.conf and fill in.
+# Supabase keys: Dashboard > Storage > S3 Configuration > Access keys.
+# These keys bypass RLS. Use them only on the machine running the copy,
+# then revoke them after cutover.
+
+[supabase]
+type = s3
+provider = Other
+access_key_id = <supabase s3 access key id>
+secret_access_key = <supabase s3 secret>
+endpoint = https://<project_ref>.storage.supabase.co/storage/v1/s3
+region = <supabase project region>
+
+[aws]
+type = s3
+provider = AWS
+env_auth = true
+region = <aws region, e.g. eu-west-2>
+
+# Commands (object keys are kept, so object_path values in the DB stay valid):
+#   rclone sync  supabase:private-documents aws:<bucket>/private-documents --progress
+#   rclone sync  supabase:public-assets     aws:<bucket>/public-assets     --progress
+#   rclone check supabase:private-documents aws:<bucket>/private-documents --size-only
+#   rclone check supabase:public-assets     aws:<bucket>/public-assets     --size-only

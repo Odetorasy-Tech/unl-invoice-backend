@@ -4,8 +4,10 @@ client CODE instead of picking the client.
 
 One row per line item. Rows with the same "Invoice group" become one
 invoice. Invoice-level columns are read from the group's first row.
-Blank invoice number = next number for that client and month, same rule
-as the form (UNL<code>INV<yy><mm><seq>, SNEPCO: UNL<code><yy><mm><seq>).
+The app always gives the invoice number, by the same rule as the form:
+UNL<code>INV<yy><mm><seq> (SNEPCO: UNL<code><yy><mm><seq>; pro forma:
+UNL<code>PF<yy><mm><seq>), where yy/mm is the period (service month).
+An "Invoice number" column in an old template is ignored.
 
 POST /api/invoices/bulk?dryRun=true  -> checks and shows what would be created
 POST /api/invoices/bulk              -> creates all, or nothing if any row is wrong
@@ -24,7 +26,8 @@ from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Font, PatternFill
 from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.datavalidation import DataValidation
-from rest_framework.decorators import api_view
+from rest_framework.decorators import api_view, parser_classes
+from rest_framework.parsers import FormParser, MultiPartParser
 from rest_framework.response import Response
 
 from api.lib import banks
@@ -33,7 +36,7 @@ from api.lib.errors import ApiError
 from api.lib.validate import parse
 from api.models import Client, Invoice, LocationInvoice
 
-from .invoices import InvoiceBody, create_invoices, serialize_invoice
+from .invoices import InvoiceBody, create_invoices, find_duplicates, serialize_invoice
 
 MAX_ROWS = 2000
 MAX_BYTES = 5 * 1024 * 1024
@@ -45,7 +48,6 @@ COLUMNS = [
     ("group", "Invoice group", 12, True, "Same value on every line of one invoice, e.g. 1, 1, 2"),
     ("client", "Client code", 12, True, "e.g. BORR, HELIX, SNEPCO"),
     ("date", "Invoice date", 13, True, "YYYY-MM-DD or a date cell"),
-    ("number", "Invoice number", 22, False, "Blank = next number automatically"),
     ("type", "Type", 9, False, "PO, NON_PO or NONE. Blank = PO if a PO number is given, else NONE"),
     ("po", "PO number", 16, False, ""),
     ("nonpo", "Non-PO ref", 14, False, ""),
@@ -55,7 +57,9 @@ COLUMNS = [
     ("period", "Period", 15, False, "Blank = month and year of the invoice date"),
     ("description", "Invoice description", 30, False, ""),
     ("currency", "Currency", 10, True, "NGN or USD"),
-    ("markup", "Markup %", 10, False, "Blank = 10. Use 0 for none"),
+    ("markup", "Markup %", 10, False, "Blank = 10. Use 0 for none. Any percentage, e.g. 12.5"),
+    ("markupamt", "Markup amount", 14, False, "A set service charge instead of a %. Leave Markup % blank"),
+    ("proforma", "Pro forma", 10, False, "Y = pro forma (PF number, no bank details). Blank = N"),
     ("vatsub", "VAT on subtotal", 14, False, "Y or N. Blank = N"),
     ("split", "Split", 18, False, "Blank = no split. e.g. NGN 50; USD 50"),
     ("line", "Line description", 40, True, "One line item per row"),
@@ -79,12 +83,15 @@ def template(request):
         cell.font = Font(bold=True, color="FFFFFF")
         cell.fill = PatternFill("solid", fgColor="1F3864" if required else "5B7DB1")
         ws.column_dimensions[get_column_letter(i)].width = width
-    ws.append([1, "BORR", date.today().isoformat(), "", "PO", "4500012345", "", "", "", "BORR NORVE", "", "",
-               "USD", 10, "N", "", "Manpower supply - Technician", 30, 450])
-    ws.append([1, "BORR", date.today().isoformat(), "", "PO", "4500012345", "", "", "", "BORR NORVE", "", "",
-               "USD", 10, "N", "", "Manpower supply - Supervisor", 30, 650])
+    example = {"group": 1, "client": "BORR", "date": date.today().isoformat(), "type": "PO", "po": "4500012345",
+               "rig": "BORR NORVE", "currency": "USD", "markup": 10, "vatsub": "N", "proforma": "N"}
+    for line, qty, rate in (("Manpower supply - Technician", 30, 450), ("Manpower supply - Supervisor", 30, 650)):
+        row = dict(example, line=line, qty=qty, rate=rate)
+        ws.append([row.get(k, "") for k, *_ in COLUMNS])
     ws.freeze_panes = "A2"
-    for col, values in (("E", "PO,NON_PO,NONE"), ("M", "NGN,USD"), ("O", "Y,N")):
+    letter = {k: get_column_letter(i) for i, (k, *_) in enumerate(COLUMNS, start=1)}
+    for key, values in (("type", "PO,NON_PO,NONE"), ("currency", "NGN,USD"), ("vatsub", "Y,N"), ("proforma", "Y,N")):
+        col = letter[key]
         dv = DataValidation(type="list", formula1=f'"{values}"', allow_blank=True)
         dv.add(f"{col}2:{col}{MAX_ROWS + 1}")
         ws.add_data_validation(dv)
@@ -98,6 +105,7 @@ def template(request):
     help_ws.append([])
     help_ws.append(["One row per line item. Rows with the same Invoice group become one invoice;"])
     help_ws.append(["the invoice columns (client, date, PO...) are read from the group's first row."])
+    help_ws.append(["The app gives every invoice its number (same rule as the form). There is no number column."])
     help_ws.append(["Delete the two example rows before uploading."])
     help_ws.column_dimensions["A"].width = 22
     help_ws.column_dimensions["C"].width = 70
@@ -199,23 +207,32 @@ def _splits(value, errors, row):
 # ---------------------------------------------------------------- numbering
 
 
-def _prefix(client_code, d: date):
-    yy, mm = f"{d.year % 100:02d}", f"{d.month:02d}"
+def _prefix(client_code, year: int, month: int, proforma=False):
+    """Same as the form (lib/invoice-utils.ts buildInvoicePrefix / buildProformaPrefix)."""
+    yy, mm = f"{year % 100:02d}", f"{month:02d}"
     base = f"UNL{client_code}"
+    if proforma:
+        return f"{base}PF{yy}{mm}"
     return f"{base}{yy}{mm}" if client_code == "SNEPCO" else f"{base}INV{yy}{mm}"
+
+
+def _period_month(period: str):
+    """(year, month) from 'MARCH 2026' / 'Mar 2026', else None."""
+    m = re.match(r"\s*([A-Za-z]+)[\s,\-]*(\d{4})", period or "")
+    if not m:
+        return None
+    name = next((i for i, x in enumerate(MONTHS, start=1) if x.startswith(m.group(1).upper()[:3])), None)
+    return (int(m.group(2)), name) if name else None
 
 
 class Numbers:
     """Next free numbers per prefix, counting invoices and location invoices."""
 
     def __init__(self):
-        self.used = set(Invoice.objects.values_list("invoice_number", flat=True)) | set(
+        self.used = set(Invoice.all_objects.values_list("invoice_number", flat=True)) | set(
             LocationInvoice.objects.values_list("invoice_number", flat=True)
         )
         self.top = {}
-
-    def taken(self, number):
-        return number in self.used
 
     def reserve(self, prefix, count):
         """Returns the first of `count` consecutive numbers under prefix."""
@@ -231,8 +248,6 @@ class Numbers:
             self.used.add(f"{prefix}{first + i:02d}")
         return f"{prefix}{first:02d}"
 
-    def add(self, number):
-        self.used.add(number)
 
 
 # ---------------------------------------------------------------- build
@@ -247,7 +262,7 @@ def _build(rows):
         groups.setdefault(key, []).append(r)
 
     numbers = Numbers()
-    plans, errors = [], []
+    plans, errors, warnings = [], [], []
     for key, lines in groups.items():
         head, row = lines[0], lines[0]["_row"]
         errs = []
@@ -266,7 +281,15 @@ def _build(rows):
         inv_type = (head.get("type") or ("PO" if po else "NONE")).upper().replace("-", "_").replace(" ", "_")
         if inv_type not in ("PO", "NON_PO", "NONE"):
             errs.append(f"Row {row}: type must be PO, NON_PO or NONE")
-        markup = _num(head["markup"], "markup %", errs, row) if head.get("markup") else 10.0
+        markup_amount = _num(head["markupamt"], "markup amount", errs, row) if head.get("markupamt") else None
+        if markup_amount is not None and markup_amount < 0:
+            errs.append(f"Row {row}: markup amount cannot be negative")
+        if markup_amount is not None and head.get("markup"):
+            errs.append(f"Row {row}: give Markup % or Markup amount, not both")
+        markup = _num(head["markup"], "markup %", errs, row) if head.get("markup") else (0.0 if markup_amount else 10.0)
+        if markup is not None and not 0 <= markup <= 100:
+            errs.append(f"Row {row}: markup % must be between 0 and 100")
+        proforma = (head.get("proforma") or "N").strip().upper() in ("Y", "YES", "TRUE", "1")
         vat_sub = (head.get("vatsub") or "N").strip().upper() in ("Y", "YES", "TRUE", "1")
         splits = _splits(head["split"], errs, row) if head.get("split") else []
         if splits and abs(sum(s["percent"] for s in splits) - 100) > 0.001:
@@ -281,7 +304,7 @@ def _build(rows):
             if qty == 0 or rate == 0:
                 errs.append(f"Row {line['_row']}: qty and rate are required and cannot be 0")
             items.append({"serialNo": i, "description": line.get("line", ""), "qty": qty or 0, "rate": rate or 0})
-            for field in ("client", "date", "currency", "po", "split"):
+            for field in ("client", "date", "currency", "po", "split", "proforma"):
                 if line.get(field) and head.get(field) and line[field].upper() != head[field].upper():
                     errs.append(f"Row {line['_row']}: {field} differs from row {row} of the same invoice group")
 
@@ -290,22 +313,9 @@ def _build(rows):
             continue
 
         count = max(1, len(splits))
-        number = head.get("number")
-        if number:
-            nums = [number] if count == 1 else [
-                f"{number[:-2]}{int(number[-2:]) + i:02d}" if number[-2:].isdigit() else None for i in range(count)
-            ]
-            if None in nums:
-                errors.append(f"Row {row}: a split invoice number must end in 2 digits")
-                continue
-            clash = [n for n in nums if numbers.taken(n)]
-            if clash:
-                errors.append(f"Row {row}: invoice number {', '.join(clash)} already exists")
-                continue
-            for n in nums:
-                numbers.add(n)
-        else:
-            number = numbers.reserve(_prefix(client.code, d), count)
+        period = head.get("period") or f"{MONTHS[d.month - 1]} {d.year}"
+        year, month = _period_month(period) or (d.year, d.month)
+        number = numbers.reserve(_prefix(client.code, year, month, proforma), count)
 
         body = {
             "invoiceNumber": number,
@@ -317,29 +327,36 @@ def _build(rows):
             "seNumber": head.get("se") or None,
             "description": head.get("description") or None,
             "rigWellName": head["rig"],
-            "period": head.get("period") or f"{MONTHS[d.month - 1]} {d.year}",
+            "period": period,
             "contractNo": head.get("contract") or None,
             "currency": currency,
             "markupPercent": markup,
             "applyVatOnSubtotal": vat_sub,
             "lineItems": items,
+            "isProforma": proforma,
         }
+        if markup_amount is not None:
+            body["markupAmount"] = markup_amount
         if splits:
             body["splits"] = splits
 
-        # Bank accounts must exist (client default for the currency, or any active one).
-        try:
-            for cur in [s["payableIn"] for s in splits] or [currency]:
-                banks.resolve_bank(client.id, cur, None)
-        except ApiError as exc:
-            errors.append(f"Row {row}: {exc.detail}")
-            continue
+        # Bank accounts must exist (client default for the currency, or any active one). Pro formas have none.
+        if not proforma:
+            try:
+                for cur in [s["payableIn"] for s in splits] or [currency]:
+                    banks.resolve_bank(client.id, cur, None)
+            except ApiError as exc:
+                errors.append(f"Row {row}: {exc.detail}")
+                continue
 
         t = calc_invoice_totals(
             [{"qty": i["qty"], "rate": i["rate"], "amount": i["qty"] * i["rate"]} for i in items],
             Decimal(str(markup)),
             vat_sub,
+            Decimal(str(markup_amount)) if markup_amount is not None else None,
         )
+        dupes = [] if proforma else find_duplicates(client.id, period, t["total"], po or "", currency)
+        warnings += [f"Row {row}: looks like {x['invoiceNumber']} ({x['reason']})" for x in dupes]
         plans.append(
             {
                 "group": key,
@@ -351,24 +368,28 @@ def _build(rows):
                 "lines": len(items),
                 "currency": currency,
                 "split": head.get("split") or "",
+                "proforma": proforma,
+                "period": period,
                 "total": float(t["total"]),
+                "possibleDuplicates": [x["invoiceNumber"] for x in dupes],
             }
         )
-    return plans, errors
+    return plans, errors, warnings
 
 
 @api_view(["POST"])
+@parser_classes([MultiPartParser, FormParser])
 def bulk_create(request):
     upload = request.FILES.get("file")
     if not upload:
         raise ApiError("Attach the filled template as 'file'", 400)
     rows = _read_rows(upload)
-    plans, errors = _build(rows)
+    plans, errors, warnings = _build(rows)
     preview = [{k: v for k, v in p.items() if k != "body"} for p in plans]
     dry_run = request.query_params.get("dryRun") in ("1", "true", "yes")
     if errors or dry_run:
         return Response(
-            {"created": 0, "invoices": preview, "errors": errors, "ok": not errors},
+            {"created": 0, "invoices": preview, "errors": errors, "warnings": warnings, "ok": not errors},
             status=400 if errors and not dry_run else 200,
         )
 
@@ -381,6 +402,7 @@ def bulk_create(request):
             "created": len(created),
             "invoices": preview,
             "errors": [],
+            "warnings": warnings,
             "ok": True,
             "ids": [i.id for i in created],
             "rows": [serialize_invoice(i) for i in created],
