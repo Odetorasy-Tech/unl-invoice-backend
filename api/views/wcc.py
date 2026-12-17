@@ -16,7 +16,7 @@ from api.lib.serial import dec
 from api.lib.validate import int_param, parse
 from api.lib import doc_processing
 from api.lib.pdf_optimize import NOT_ALLOWED, allowed
-from api.models import Wcc, WccDocument, WccLineItem
+from api.models import ServiceEntry, Wcc, WccDocument, WccLineItem
 
 VENDOR_NAME = "Uniterm Nigeria Limited"
 
@@ -93,6 +93,13 @@ def wcc_detail(w):
     data = wcc_row(w)
     data["lineItems"] = [row(l, decimals="string") for l in WccLineItem.objects.filter(wcc_id=w.id).order_by("id")]
     data["documents"] = [row(d, decimals="string") for d in WccDocument.objects.filter(wcc_id=w.id).order_by("sort_order")]
+    # every SE of this WCC (the header field holds only one, often blank)
+    numbers = [n for n in ServiceEntry.objects.filter(wcc_id=w.id).order_by("se_number").values_list("se_number", flat=True)]
+    for li in data["lineItems"]:
+        n = (li.get("serviceEntryNumber") or "").strip().upper()
+        if n and n not in numbers:
+            numbers.append(n)
+    data["serviceEntryNumbers"] = numbers
     return data
 
 

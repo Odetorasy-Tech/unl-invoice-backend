@@ -24,6 +24,7 @@ def _se_json(se, invoices, wccs, clients):
     billed = {"USD": 0.0, "NGN": 0.0}
     for i in invs:
         billed[i["currency"]] = billed.get(i["currency"], 0.0) + i["amount"]
+    eff = se_lib.effective_amounts(se, invs)
     return {
         "id": se.id,
         "seNumber": se.se_number,
@@ -35,6 +36,10 @@ def _se_json(se, invoices, wccs, clients):
         "poNumber": se.po_number,
         "amountUsd": _num(se.amount_usd),
         "amountNgn": _num(se.amount_ngn),
+        # the SE's amount, or what its invoices billed before VAT when it has none
+        "effectiveUsd": float(eff["USD"]) if eff["USD"] is not None else None,
+        "effectiveNgn": float(eff["NGN"]) if eff["NGN"] is not None else None,
+        "amountFromInvoices": se.amount_usd is None and se.amount_ngn is None and bool(invs),
         "seDate": se.se_date.isoformat() if se.se_date else None,
         "notes": se.notes,
         "invoices": invs,

@@ -100,6 +100,22 @@ def _dec(v):
     return Decimal(str(v)) if v is not None else ZERO
 
 
+def effective_amounts(se, invs) -> dict:
+    """
+    {currency: Decimal or None}: the SE's own amount, or, when it has none, what
+    its invoices billed before VAT (an SE is billed by its invoices).
+    """
+    out = {}
+    for c in CURRENCIES:
+        own = getattr(se, f"amount_{c.lower()}")
+        if own is not None:
+            out[c] = _dec(own)
+            continue
+        billed = [Decimal(str(i["beforeVat"])) for i in invs if i["currency"] == c]
+        out[c] = sum(billed, ZERO) if billed else None
+    return out
+
+
 def wcc_summary(w: Wcc, ses=None) -> dict:
     """
     Per currency:
@@ -115,9 +131,14 @@ def wcc_summary(w: Wcc, ses=None) -> dict:
     out_apps = list(WccExcessApplication.objects.filter(from_wcc_id=w.id))
     in_apps = list(WccExcessApplication.objects.filter(to_wcc_id=w.id))
     totals = {"USD": _dec(w.total_usd), "NGN": _dec(w.total_ngn)}
+    by_se = invoices_by_se([s.se_number for s in ses])
+    eff = [effective_amounts(s, by_se.get(s.se_number, [])) for s in ses]
+    # Each currency is its own amount: a two-currency WCC is covered by SE amounts
+    # (or the invoices) in USD and in NGN separately.
+    se_sums = {c: sum((e[c] or ZERO for e in eff), ZERO) for c in CURRENCIES}
     result = {}
     for c in CURRENCIES:
-        se_sum = sum((_dec(getattr(s, f"amount_{c.lower()}")) for s in ses), ZERO)
+        se_sum = se_sums[c]
         covered_in = sum((a.amount for a in in_apps if a.currency == c), ZERO)
         applied_out = sum((a.amount for a in out_apps if a.currency == c), ZERO)
         excess = max(se_sum - totals[c], ZERO)
