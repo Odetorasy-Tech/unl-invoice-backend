@@ -162,6 +162,9 @@ class Location(Unmanaged):
     active = models.BooleanField(default=True)
     wcc_well_name = models.TextField(null=True, blank=True)
     wcc_network_act = models.TextField(null=True, blank=True)
+    # who WCCs for this location are emailed to (empty = the client's usual recipients). Migration 0020.
+    wcc_to_emails = models.JSONField(null=True, blank=True)
+    wcc_cc_emails = models.JSONField(null=True, blank=True)
     created_at = models.DateTimeField(default=timezone.now)
     updated_at = models.DateTimeField(null=True, blank=True)
 
@@ -517,6 +520,7 @@ class Wcc(Unmanaged):
     prepared_by_title = models.TextField(null=True, blank=True)
     invoicing_source_type = models.CharField(max_length=20, null=True, blank=True)
     invoicing_source_date = models.TextField(null=True, blank=True)
+    location_id = models.IntegerField(null=True, blank=True)  # rig rate / catering WCCs. Migration 0020.
     created_at = models.DateTimeField(default=timezone.now)
     updated_at = models.DateTimeField(null=True, blank=True)
 
@@ -685,8 +689,9 @@ DOCUMENT_TYPES = ["INVOICE", "PROFORMA", "LOCATION_INVOICE", "WCC", "REMINDER", 
 
 class EmailTemplate(models.Model):
     """
-    Subject + body with {{placeholders}}. client=NULL is the default used
-    for any client without its own template for that document type.
+    Subject + body with {{placeholders}}. Most specific wins: the location's
+    template (WCC / location invoice), then the client's, then the default
+    (client=NULL).
     """
 
     id = models.AutoField(primary_key=True)
@@ -694,6 +699,8 @@ class EmailTemplate(models.Model):
         Client, on_delete=models.CASCADE, db_column="client_id", null=True, blank=True, related_name="+"
     )
     document_type = models.CharField(max_length=20)
+    # set for a template of one location (WCC / location invoice); client is then that location's client
+    location_id = models.IntegerField(null=True, blank=True, db_index=True)
     subject = models.TextField()
     body = models.TextField()
     created_at = models.DateTimeField(default=timezone.now)
@@ -704,8 +711,13 @@ class EmailTemplate(models.Model):
         constraints = [
             models.UniqueConstraint(
                 fields=["client", "document_type"],
-                condition=models.Q(client__isnull=False),
+                condition=models.Q(client__isnull=False, location_id__isnull=True),
                 name="email_templates_client_type_unique",
+            ),
+            models.UniqueConstraint(
+                fields=["location_id", "document_type"],
+                condition=models.Q(location_id__isnull=False),
+                name="email_templates_location_type_unique",
             ),
             models.UniqueConstraint(
                 fields=["document_type"],

@@ -25,6 +25,17 @@ class LocationBody(serializers.Serializer):
     active = serializers.BooleanField()
     wccWellName = serializers.CharField(required=False, allow_null=True, allow_blank=True)
     wccNetworkAct = serializers.CharField(required=False, allow_null=True, allow_blank=True)
+    wccToEmails = serializers.ListField(child=serializers.EmailField(), required=False, allow_null=True)
+    wccCcEmails = serializers.ListField(child=serializers.EmailField(), required=False, allow_null=True)
+
+
+def _emails(values):
+    out = []
+    for e in values or []:
+        e = e.strip().lower()
+        if e and e not in out:
+            out.append(e)
+    return out or None
 
 
 class DuplicateBody(serializers.Serializer):
@@ -97,6 +108,8 @@ def locations(request):
             active=body["active"],
             wcc_well_name=body.get("wccWellName") or None,
             wcc_network_act=body.get("wccNetworkAct") or None,
+            wcc_to_emails=_emails(body.get("wccToEmails")),
+            wcc_cc_emails=_emails(body.get("wccCcEmails")),
         )
         # The 4 fixed catering categories always exist, starting at price 0.
         LocationCateringPrice.objects.bulk_create(
@@ -133,6 +146,10 @@ def location_item(request, location_id):
     location.active = body["active"]
     location.wcc_well_name = body.get("wccWellName") or None
     location.wcc_network_act = body.get("wccNetworkAct") or None
+    if "wccToEmails" in body:
+        location.wcc_to_emails = _emails(body.get("wccToEmails"))
+    if "wccCcEmails" in body:
+        location.wcc_cc_emails = _emails(body.get("wccCcEmails"))
     location.updated_at = timezone.now()
     location.save()
     return Response(location_detail(location_id))

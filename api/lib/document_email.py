@@ -31,6 +31,7 @@ from api.models import (
     EmailTemplate,
     Invoice,
     InvoiceDocument,
+    Location,
     LocationInvoice,
     LocationInvoiceDocument,
     Wcc,
@@ -111,12 +112,28 @@ def supporting(model, **filters):
     return [(d.filename, d.content_type, d.object_path) for d in docs]
 
 
-def get_template(document_type, client_id):
-    t = EmailTemplate.objects.filter(document_type=document_type, client_id=client_id).first()
+def get_template(document_type, client_id, location_id=None):
+    t = None
+    if location_id:
+        t = EmailTemplate.objects.filter(document_type=document_type, location_id=location_id).first()
+    t = t or EmailTemplate.objects.filter(
+        document_type=document_type, client_id=client_id, location_id__isnull=True
+    ).first()
     t = t or EmailTemplate.objects.filter(document_type=document_type, client_id__isnull=True).first()
     if t is None and document_type == "PROFORMA":  # no pro forma template yet: use the invoice one
-        return get_template("INVOICE", client_id)
+        return get_template("INVOICE", client_id, location_id)
     return t
+
+
+def wcc_location(w):
+    """The location a WCC was made for: saved on the WCC, else the client's only location with that WCC well name."""
+    if w.location_id:
+        return Location.objects.filter(id=w.location_id).first()
+    name = (w.well_name or "").strip()
+    if not name:
+        return None
+    hits = list(Location.objects.filter(client_id=w.client_id, wcc_well_name__iexact=name)[:2])
+    return hits[0] if len(hits) == 1 else None
 
 
 def suggested_recipients(client_id, mode):
@@ -151,6 +168,7 @@ class Bundle:
     items: list
     on_sent_to_client: Callable[[], None] | None = None
     template_type: str | None = None  # email template to use, if not document_type (PROFORMA)
+    location: object | None = None  # WCC for a location with its own recipients
 
 
 def _sender_values(user):
@@ -291,6 +309,7 @@ def location_batch_bundle(split_batch_id, user) -> Bundle:
         values,
         items,
         on_sent_to_client=lambda: _mark_sent(LocationInvoice, ids, client.payment_terms_days),
+        location=Location.objects.filter(id=first.location_id).first(),
     )
 
 
@@ -325,16 +344,24 @@ def wcc_bundle(wcc_id, user, use_effective_quantity_only=False) -> Bundle:
         "totalNgn": fmt(w.total_ngn) if w.total_ngn else "",
         **_sender_values(user),
     }
-    return Bundle("WCC", client, [w.id], values, [item])
+    return Bundle("WCC", client, [w.id], values, [item], location=wcc_location(w))
 
 
 # ---------------------------------------------------------------- preview / send
 
 
 def preview(bundle: Bundle, mode: str) -> dict:
-    tpl = get_template(bundle.template_type or bundle.document_type, bundle.client.id)
+    tpl = get_template(
+        bundle.template_type or bundle.document_type, bundle.client.id,
+        bundle.location.id if bundle.location is not None else None,
+    )
     subject_t, body_t = (tpl.subject, tpl.body) if tpl else ("", "")
     to, cc = suggested_recipients(bundle.client.id, mode)
+    loc = bundle.location
+    if mode == "client" and loc is not None and (loc.wcc_to_emails or loc.wcc_cc_emails):
+        # this location has its own WCC recipients: they replace the client's To, and add to CC
+        to = list(loc.wcc_to_emails or []) or to
+        cc = cc + [e for e in (loc.wcc_cc_emails or []) if e not in cc]
     return {
         "documentType": bundle.document_type,
         "documentIds": bundle.ids,

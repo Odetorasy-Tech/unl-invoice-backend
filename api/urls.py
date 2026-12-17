@@ -112,6 +112,7 @@ urlpatterns = [
     path("service-entries/sync", service_entries.sync),
     path("service-entries/needs-linking", service_entries.needs_linking),
     path("service-entries/link-invoice", service_entries.link_invoice),
+    path("service-entries/billing", service_entries.billing),
     path("service-entries/<int:se_id>", service_entries.service_entry_item),
     path("wccs/<int:wcc_id>/invoicing-source", wcc.invoicing_source),
     path("wccs/<int:wcc_id>/documents", wcc.documents),

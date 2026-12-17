@@ -85,6 +85,7 @@ def invoices_by_se(numbers) -> dict:
                     "invoiceNumber": inv.invoice_number,
                     "currency": cur,
                     "amount": float(amount),
+                    "beforeVat": float(amount - Decimal(str(inv.vat or 0))),
                     "invoiceDate": inv.invoice_date,
                     "paid": bool(inv.paid),
                 }

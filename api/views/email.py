@@ -14,7 +14,7 @@ from api.lib.errors import ApiError
 from api.lib.rows import row
 from api.lib.templating import PLACEHOLDERS, unknown_placeholders
 from api.lib.validate import int_param, parse
-from api.models import DOCUMENT_TYPES, Client, ClientEmailSettings, EmailLog, EmailSettings, EmailTemplate
+from api.models import DOCUMENT_TYPES, Client, ClientEmailSettings, EmailLog, EmailSettings, EmailTemplate, Location
 
 
 def _emails():
@@ -155,6 +155,7 @@ def placeholders(request):
 
 class TemplateBody(serializers.Serializer):
     clientId = serializers.IntegerField(required=False, allow_null=True)
+    locationId = serializers.IntegerField(required=False, allow_null=True)  # WCC / location invoice only
     documentType = serializers.ChoiceField(choices=DOCUMENT_TYPES)
     subject = serializers.CharField()
     body = serializers.CharField()
@@ -175,15 +176,24 @@ def templates(request):
             qs = qs.filter(Q(client_id=client_id) | Q(client_id__isnull=True))
         return Response([_template_json(t) for t in qs])
     body = parse(TemplateBody, request.data)
+    client_id, location_id = body.get("clientId"), body.get("locationId")
+    if location_id:
+        if body["documentType"] not in ("WCC", "LOCATION_INVOICE"):
+            raise ApiError("Only WCC and location invoice templates can be set per location.", 400)
+        location = Location.objects.filter(id=location_id).first()
+        if not location:
+            raise ApiError("That location no longer exists. Refresh the page.", 400)
+        client_id = location.client_id
     try:
         t = EmailTemplate.objects.create(
-            client_id=body.get("clientId"),
+            client_id=client_id,
+            location_id=location_id or None,
             document_type=body["documentType"],
             subject=body["subject"],
             body=body["body"],
         )
     except IntegrityError:
-        raise ApiError("A template for this client and document type already exists — edit that one instead.", 400)
+        raise ApiError("A template for this client (or location) and document already exists — edit that one instead.", 400)
     return Response(_template_json(t), status=201)
 
 

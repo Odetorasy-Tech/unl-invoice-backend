@@ -257,3 +257,31 @@ def apply_excess(request, wcc_id):
 def excess_item(request, application_id):
     WccExcessApplication.objects.filter(id=application_id).delete()
     return Response(status=204)
+
+
+@api_view(["GET"])
+def billing(request):
+    """
+    How much of an SE is left to invoice in one currency (amounts before VAT):
+    {found, seNumber, amount, invoiced, left, invoices}. SE values are compared
+    with invoice values before VAT, like the WCC they come from.
+    """
+    number = se_lib.norm(request.query_params.get("seNumber") or "")
+    currency = (request.query_params.get("currency") or "").upper()
+    if not number or currency not in ("USD", "NGN"):
+        return Response({"found": False})
+    se = ServiceEntry.objects.filter(se_number=number).first()
+    if not se:
+        return Response({"found": False, "seNumber": number})
+    amount = getattr(se, f"amount_{currency.lower()}")
+    invoices = [i for i in se_lib.invoices_by_se([number]).get(number, []) if i["currency"] == currency]
+    invoiced = sum(Decimal(str(i["beforeVat"])) for i in invoices)
+    return Response({
+        "found": True,
+        "seNumber": number,
+        "currency": currency,
+        "amount": float(amount) if amount is not None else None,
+        "invoiced": float(invoiced),
+        "left": float(amount - invoiced) if amount is not None else None,
+        "invoices": invoices,
+    })
