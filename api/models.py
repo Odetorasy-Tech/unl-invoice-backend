@@ -10,6 +10,7 @@ bottom of this file are normal Django models created by
 Field and column names mirror the old Drizzle schema exactly.
 """
 import uuid
+from decimal import Decimal
 
 from django.db import models
 from django.utils import timezone
@@ -241,6 +242,7 @@ class PaymentColumns(models.Model):
     bank_charges = models.DecimalField(max_digits=20, decimal_places=4, null=True, blank=True)
     net_amount_received = models.DecimalField(max_digits=20, decimal_places=4)
     reference = models.TextField(null=True, blank=True)
+    receipt_id = models.IntegerField(null=True, blank=True)  # the bank receipt it came from (migration 0022)
     created_at = models.DateTimeField(default=timezone.now)
     updated_at = models.DateTimeField(null=True, blank=True)
 
@@ -684,7 +686,7 @@ class ClientEmailSettings(models.Model):
         db_table = "client_email_settings"
 
 
-DOCUMENT_TYPES = ["INVOICE", "PROFORMA", "LOCATION_INVOICE", "WCC", "REMINDER", "STATEMENT"]
+DOCUMENT_TYPES = ["INVOICE", "PROFORMA", "LOCATION_INVOICE", "WCC", "REMINDER", "STATEMENT", "PAYMENT_ADVICE"]
 
 
 class EmailTemplate(models.Model):
@@ -1008,3 +1010,52 @@ class TrackerRow(models.Model):
 
     class Meta:
         db_table = "tracker_rows"
+
+
+class ClientPaymentSettings(models.Model):
+    """How a client deducts from payments (defaults; each payment can change them)."""
+
+    BASES = [("MARKUP_ELSE_NET", "Mark-up, or the amount before VAT when there is no mark-up"),
+             ("NET", "Amount before VAT")]
+
+    id = models.AutoField(primary_key=True)
+    client_id = models.IntegerField(unique=True)
+    deducts_vat = models.BooleanField(default=False)  # client keeps the invoice's VAT
+    wht_percent = models.DecimalField(max_digits=6, decimal_places=3, default=Decimal("5"))
+    ncd_applies = models.BooleanField(default=False)
+    ncd_percent = models.DecimalField(max_digits=6, decimal_places=3, default=Decimal("1"))
+    deduction_base = models.CharField(max_length=20, choices=BASES, default="MARKUP_ELSE_NET")  # for NCD
+    # what WHT is taken on: the mark-up, the reimbursable part, or both (the amount before VAT)
+    wht_on = models.CharField(max_length=10, default="MARKUP")
+    updated_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        db_table = "client_payment_settings"
+
+
+class Receipt(models.Model):
+    """
+    Money received from a client (one bank credit). It is either knocked off
+    against invoices at once, or kept AWAITING_ADVICE until the client's
+    payment advice says what it paid for.
+    """
+
+    STATUSES = ["AWAITING_ADVICE", "ALLOCATED"]
+
+    id = models.AutoField(primary_key=True)
+    client_id = models.IntegerField(db_index=True)
+    currency = models.CharField(max_length=3)
+    amount = models.DecimalField(max_digits=20, decimal_places=2)
+    received_date = models.DateField()
+    bank_reference = models.TextField(blank=True, default="")
+    payment_advice_number = models.TextField(blank=True, default="")
+    status = models.CharField(max_length=20, default="AWAITING_ADVICE", db_index=True)
+    items = models.JSONField(default=list, blank=True)  # [{"type": "INVOICE", "id": 1}] picked when logged
+    notes = models.TextField(blank=True, default="")
+    advice_requested_at = models.DateTimeField(null=True, blank=True)
+    created_by_user_id = models.TextField(blank=True, default="")
+    created_at = models.DateTimeField(default=timezone.now)
+    updated_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        db_table = "receipts"

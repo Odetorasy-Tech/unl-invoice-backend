@@ -99,6 +99,17 @@ def render(text: str, values: dict) -> str:
     return PLACEHOLDER.sub(sub, text or "")
 
 
+PLACEHOLDERS["PAYMENT_ADVICE"] = {
+    "clientName": "Client name",
+    "clientCode": "Client code",
+    "amount": "Amount received, with currency",
+    "receivedDate": "Date the money came in",
+    "bankReference": "Bank reference of the credit",
+    "invoiceList": "The invoices it is believed to cover, one per line",
+    "senderName": "Name of the person sending",
+    "senderPosition": "Position of the person sending",
+    "companyName": "Your company name",
+}
 PLACEHOLDERS["PROFORMA"] = PLACEHOLDERS["INVOICE"]  # pro formas offer the same placeholders
 
 

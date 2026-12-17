@@ -2,6 +2,7 @@
 from django.urls import path, re_path
 
 from api.views import (
+    receipts,
     approvals,
     bulk_invoices,
     auth,
@@ -113,6 +114,13 @@ urlpatterns = [
     path("service-entries/needs-linking", service_entries.needs_linking),
     path("service-entries/link-invoice", service_entries.link_invoice),
     path("service-entries/billing", service_entries.billing),
+    path("payments/settings/<int:client_id>", receipts.payment_settings),
+    path("payments/open-items", receipts.open_items),
+    path("payments/receipts", receipts.receipts),
+    path("payments/receipts/<int:receipt_id>", receipts.receipt_item),
+    path("payments/receipts/<int:receipt_id>/knock-off", receipts.receipt_knock_off),
+    path("payments/receipts/<int:receipt_id>/undo", receipts.receipt_undo),
+    path("payments/receipts/<int:receipt_id>/advice", receipts.receipt_advice),
     path("service-entries/<int:se_id>", service_entries.service_entry_item),
     path("wccs/<int:wcc_id>/invoicing-source", wcc.invoicing_source),
     path("wccs/<int:wcc_id>/documents", wcc.documents),
