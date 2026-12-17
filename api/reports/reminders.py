@@ -63,9 +63,9 @@ def build(client: Client, rows, user=None):
         "asOf": today().strftime("%d %b %Y"),
         **sender_values(user),
     }
-    tpl = get_template("REMINDER", client.id)
-    subject = templating.render(tpl.subject if tpl else "Overdue invoices - {{clientName}}", values)
-    body = templating.render(tpl.body if tpl else "{{overdueList}}", values)
+    tpl = get_template("REMINDER", client.id)  # the client's own; never the default
+    subject = templating.render(tpl.subject, values) if tpl else ""
+    body = templating.render(tpl.body, values) if tpl else ""
     to, cc = suggested_recipients(client.id, "client")
     stamp = today().strftime("%Y%m%d")
     xlsx = build_report(f"Statement of overdue invoices - {client.name}", COLUMNS, rows,
@@ -75,6 +75,7 @@ def build(client: Client, rows, user=None):
         "cc": cc,
         "subject": subject,
         "body": body,
+        "noTemplate": tpl is None,
         "attachment": (f"Overdue_Statement_{client.code}_{stamp}.xlsx",
                        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", xlsx),
         "rows": rows,
@@ -103,6 +104,7 @@ def preview(min_days=None):
                 "cc": b["cc"],
                 "subject": b["subject"],
                 "body": b["body"],
+                "noTemplate": b["noTemplate"],
                 "count": len(rows),
                 "totals": b["totals"],
                 "rows": rows,
@@ -127,6 +129,12 @@ def send_reminders(client_ids=None, user=None, min_days=None):
         if not client:
             continue
         b = build(client, rows, user)
+        if b["noTemplate"]:
+            from api.lib.document_email import missing_template_message
+
+            results.append({"clientCode": client.code, "status": "SKIPPED",
+                            "error": missing_template_message("REMINDER", client)})
+            continue
         if not b["to"]:
             results.append({"clientCode": client.code, "status": "SKIPPED", "error": "No 'To' address for this client"})
             continue

@@ -306,7 +306,7 @@ def receipt_json(r: Receipt) -> dict:
 
 def advice_email(receipt: Receipt, user=None) -> dict:
     from api.lib import templating
-    from api.lib.document_email import get_template
+    from api.lib.document_email import require_template
     from api.reports.ageing import recipients
     from api.reports.common import sender_values
 
@@ -328,13 +328,13 @@ def advice_email(receipt: Receipt, user=None) -> dict:
         "invoiceList": "\n".join(lines) or "(not yet matched)",
         **sender_values(user),
     }
-    tpl = get_template("PAYMENT_ADVICE", client.id)
+    tpl = require_template("PAYMENT_ADVICE", client)  # the client's own; never the default
     to, cc = recipients(client.id)  # the vendor-services (statement) address, else the invoice address
     return {
         "to": to,
         "cc": cc,
-        "subject": templating.render(tpl.subject if tpl else "Request for payment advice - {{amount}}", values),
-        "body": templating.render(tpl.body if tpl else "Kindly send the payment advice for {{amount}}.", values),
+        "subject": templating.render(tpl.subject, values),
+        "body": templating.render(tpl.body, values),
     }
 
 

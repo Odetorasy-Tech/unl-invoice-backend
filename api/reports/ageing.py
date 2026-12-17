@@ -178,9 +178,9 @@ def build_email(client: Client, data, user=None):
         "count": len(data),
         **sender_values(user),
     }
-    tpl = get_template("STATEMENT", client.id)
-    subject = templating.render(tpl.subject if tpl else "Statement of account - {{clientName}} - {{asOf}}", values)
-    body = templating.render(tpl.body if tpl else "Total outstanding: {{totalOutstanding}}", values)
+    tpl = get_template("STATEMENT", client.id)  # the client's own; never the default
+    subject = templating.render(tpl.subject, values) if tpl else ""
+    body = templating.render(tpl.body, values) if tpl else ""
     to, cc = recipients(client.id)
     stamp = today().strftime("%Y%m%d")
     return {
@@ -188,6 +188,7 @@ def build_email(client: Client, data, user=None):
         "cc": cc,
         "subject": subject,
         "body": body,
+        "noTemplate": tpl is None,
         "attachments": [
             (f"Statement_{client.code}_{stamp}.pdf", "application/pdf", statement_pdf(client, data)),
             (f"Statement_{client.code}_{stamp}.xlsx",
@@ -206,6 +207,12 @@ def send_statements(client_ids, user=None) -> list:
                             "message": "Nothing outstanding, so no statement was sent."})
             continue
         e = build_email(client, data, user)
+        if e["noTemplate"]:
+            from api.lib.document_email import missing_template_message
+
+            results.append({"clientId": client.id, "clientName": client.name, "ok": False,
+                            "message": missing_template_message("STATEMENT", client)})
+            continue
         if not e["to"]:
             results.append({"clientId": client.id, "clientName": client.name, "ok": False,
                             "message": "No statement email address. Add one in Settings > Clients > Email."})

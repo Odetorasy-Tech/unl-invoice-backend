@@ -112,16 +112,41 @@ def supporting(model, **filters):
     return [(d.filename, d.content_type, d.object_path) for d in docs]
 
 
+TEMPLATE_LABELS = {
+    "INVOICE": "Invoice", "PROFORMA": "Pro forma invoice", "LOCATION_INVOICE": "Location invoice",
+    "WCC": "WCC", "REMINDER": "Overdue reminder", "STATEMENT": "Statement of account",
+    "PAYMENT_ADVICE": "Request for payment advice",
+}
+
+
 def get_template(document_type, client_id, location_id=None):
+    """
+    The template saved for this location or client. Never the default: the
+    default is only a starting point in Settings, so a client must have its
+    own saved template before anything is emailed to it.
+    """
     t = None
     if location_id:
         t = EmailTemplate.objects.filter(document_type=document_type, location_id=location_id).first()
     t = t or EmailTemplate.objects.filter(
         document_type=document_type, client_id=client_id, location_id__isnull=True
     ).first()
-    t = t or EmailTemplate.objects.filter(document_type=document_type, client_id__isnull=True).first()
-    if t is None and document_type == "PROFORMA":  # no pro forma template yet: use the invoice one
+    if t is None and document_type == "PROFORMA":  # no pro forma template: the client's own invoice one
         return get_template("INVOICE", client_id, location_id)
+    return t
+
+
+def missing_template_message(document_type, client) -> str:
+    label = TEMPLATE_LABELS.get(document_type, document_type.title())
+    name = getattr(client, "code", None) or getattr(client, "name", "this client")
+    return (f"{name} has no saved {label} email template, so nothing was sent. Go to Settings > Email > "
+            f"Templates, pick \"{label}\" and {name}, check the wording and save it. Then send again.")
+
+
+def require_template(document_type, client, location_id=None):
+    t = get_template(document_type, client.id, location_id)
+    if t is None:
+        raise ApiError(missing_template_message(document_type, client), 409)
     return t
 
 
@@ -351,11 +376,11 @@ def wcc_bundle(wcc_id, user, use_effective_quantity_only=False) -> Bundle:
 
 
 def preview(bundle: Bundle, mode: str) -> dict:
-    tpl = get_template(
-        bundle.template_type or bundle.document_type, bundle.client.id,
+    tpl = require_template(
+        bundle.template_type or bundle.document_type, bundle.client,
         bundle.location.id if bundle.location is not None else None,
     )
-    subject_t, body_t = (tpl.subject, tpl.body) if tpl else ("", "")
+    subject_t, body_t = tpl.subject, tpl.body
     to, cc = suggested_recipients(bundle.client.id, mode)
     loc = bundle.location
     if mode == "client" and loc is not None and (loc.wcc_to_emails or loc.wcc_cc_emails):
@@ -415,6 +440,8 @@ def send(bundle: Bundle, user, *, mode, to, cc, user_ids, subject, body, mark_as
         raise ApiError("Add at least one recipient", 400)
     if not (subject or "").strip():
         raise ApiError("Subject is required", 400)
+    require_template(bundle.template_type or bundle.document_type, bundle.client,
+                     bundle.location.id if bundle.location is not None else None)
 
     attachments, warnings = [], []
     for item in bundle.items:
