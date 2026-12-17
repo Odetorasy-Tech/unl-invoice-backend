@@ -54,7 +54,7 @@ COLUMNS = [
     ("se", "SE number", 14, False, ""),
     ("contract", "Contract no", 16, False, ""),
     ("rig", "Rig / well", 18, True, ""),
-    ("period", "Period", 15, False, "Blank = month and year of the invoice date"),
+    ("period", "Period", 15, False, "Month of service, e.g. MARCH 2026 (Mar 2026, 03/2026 or a date also work). Blank = invoice date's month"),
     ("description", "Invoice description", 30, False, ""),
     ("currency", "Currency", 10, True, "NGN or USD"),
     ("markup", "Markup %", 10, False, "Blank = 10. Use 0 for none. Any percentage, e.g. 12.5"),
@@ -218,6 +218,12 @@ def _prefix(client_code, year: int, month: int, proforma=False):
 
 def _period_month(period: str):
     """(year, month) from 'MARCH 2026' / 'Mar 2026', else None."""
+    d = re.match(r"\s*(\d{4})-(\d{1,2})", period or "")  # a date cell, e.g. 2026-03-01
+    if d and 1 <= int(d.group(2)) <= 12:
+        return int(d.group(1)), int(d.group(2))
+    d = re.match(r"\s*(\d{1,2})[/\-.](\d{4})\s*$", period or "")  # 03/2026
+    if d and 1 <= int(d.group(1)) <= 12:
+        return int(d.group(2)), int(d.group(1))
     m = re.match(r"\s*([A-Za-z]+)[\s,\-]*(\d{4})", period or "")
     if not m:
         return None
@@ -313,8 +319,12 @@ def _build(rows):
             continue
 
         count = max(1, len(splits))
-        period = head.get("period") or f"{MONTHS[d.month - 1]} {d.year}"
-        year, month = _period_month(period) or (d.year, d.month)
+        given = head.get("period", "")
+        if given and not _period_month(given):
+            errors.append(f"Row {row}: period '{given}' is not a month, use e.g. MARCH 2026")
+            continue
+        year, month = _period_month(given) if given else (d.year, d.month)
+        period = f"{MONTHS[month - 1]} {year}"  # always stored like the form: MARCH 2026
         number = numbers.reserve(_prefix(client.code, year, month, proforma), count)
 
         body = {
