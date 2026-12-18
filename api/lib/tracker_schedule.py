@@ -1,8 +1,14 @@
 """
 Schedule for one tracker (the client or clients it was uploaded for): an Excel
-workbook in the offline tracker's own layout, with five sheets
+workbook in the offline tracker's own layout. Two separate trackers:
 
-  Sent WCC, Outstanding WCC, Sent Invoices, Outstanding Invoices, Payment Analysis
+  invoice tracker: All Invoices USD, All Invoices NGN, Outstanding Invoices USD, Outstanding Invoices NGN,
+                   Payment Analysis USD, Payment Analysis NGN
+  WCC tracker:     Outstanding WCC (one sheet per location, or one lump-sum sheet)
+
+Outstanding WCC follows the uploaded tracker: one sheet per location when it had several WCC
+sheets, one sheet when it had one. With no uploaded WCC sheet: per location when the WCCs are
+at more than one location.
 
 Each sheet starts from the rows of the last uploaded tracker and adds what the
 app knows that the tracker does not:
@@ -28,6 +34,7 @@ from api.models import (
     Invoice,
     InvoicePayment,
     LocationInvoice,
+    Location,
     LocationInvoicePayment,
     TrackerRow,
     Wcc,
@@ -160,8 +167,8 @@ def _wcc_sent_dates(wcc_ids):
     return out
 
 
-def _wcc_row(w, customer, sent):
-    return {"month": w.created_at.strftime("%b %Y") if w.created_at else "", "serviceType": w.job_description or "",
+def _wcc_row(w, customer, sent, location=""):
+    return {"_location": location,"month": w.created_at.strftime("%b %Y") if w.created_at else "", "serviceType": w.job_description or "",
             "customer": customer, "rig": w.well_name or "", "valueNgn": w.total_ngn or None,
             "valueUsd": w.total_usd or None, "submittedDate": sent, "days": _days(sent) if sent else None,
             "wccNumber": w.wcc_number, "_source": "App"}
@@ -196,6 +203,7 @@ def build(client_ids) -> dict:
                 d["_source"] = "Tracker"
                 d["_numbers"] = [n.strip() for n in r.invoice_numbers.split(",") if n.strip()]
                 d["_kind"] = k
+                d["_sheet"] = r.sheet_name
                 out.append(d)
         return out
 
@@ -258,20 +266,64 @@ def build(client_ids) -> dict:
                    and (w.total_ngn or w.total_usd)
                    for r in rows if r["_source"] == "Tracker")
 
+    loc_names = dict(Location.objects.filter(id__in={w.location_id for w in wccs if w.location_id})
+                     .values_list("id", "name"))
     sent_wcc = rows_of("SENT_WCC")
     out_wcc = rows_of("OUT_WCC")
     for w in wccs:
         sent = sent_dates.get(w.id)
+        loc = loc_names.get(w.location_id, "")
         if sent and not on_tracker(sent_wcc, w):
-            sent_wcc.append(_wcc_row(w, customer(w), sent))
+            sent_wcc.append(_wcc_row(w, customer(w), sent, loc))
         if statuses.get(w.id) in ("NO_SE", "SE_UNRECONCILED", "PARTLY_COVERED") and not on_tracker(out_wcc, w):
-            out_wcc.append(_wcc_row(w, customer(w), sent))
+            out_wcc.append(_wcc_row(w, customer(w), sent, loc))
     for r in sent_wcc:
         if r["_source"] == "Tracker":
             r["days"] = _days(r.get("submittedDate"), r.get("poReceivedDate")) or r.get("days")
 
+    for rows in (sent_rows, out_rows, paid_rows):
+        for r in rows:
+            r["_currencies"] = _row_currencies(r, doc_by_number)
     return {"SENT_WCC": sent_wcc, "OUT_WCC": out_wcc, "SENT_INV": sent_rows, "OUT_INV": out_rows, "PAID": paid_rows,
+            "_wcc_groups": wcc_groups(out_wcc, [r for r in uploaded if r.kind == "OUT_WCC"]),
             "_clients": clients}
+
+
+def _row_currencies(r, doc_by_number) -> list:
+    """Which currency sheet(s) a row goes on."""
+    if r.get("_currency") in ("USD", "NGN"):
+        return [r["_currency"]]
+    curs = [c for c, sfx in (("USD", "Usd"), ("NGN", "Ngn"))
+            if any(ti._num(v) for k, v in r.items() if k.endswith(sfx) and not k.startswith("_"))]
+    return curs or [_cur_of(r, doc_by_number)]
+
+
+BAD_TITLE = str.maketrans({c: " " for c in "[]:*?/\\"})
+
+
+def _title(t: str) -> str:
+    return " ".join(t.translate(BAD_TITLE).split())[:31] or "Sheet"
+
+
+def wcc_groups(rows, uploaded_rows) -> list:
+    """[(sheet title, rows)] for Outstanding WCC: one per location, or one lump sum."""
+    tracker_sheets = list(dict.fromkeys(r.sheet_name for r in uploaded_rows))
+    locations = {r.get("_location") for r in rows if r.get("_source") == "App" and r.get("_location")}
+    per_location = len(tracker_sheets) > 1 or (not tracker_sheets and len(locations) > 1)
+    if not per_location:
+        title = _title(tracker_sheets[0]) if tracker_sheets else "Outstanding WCC"
+        return [(title, rows)]
+    groups = {_title(t): [] for t in tracker_sheets}
+    for r in rows:
+        if r.get("_source") == "Tracker" and r.get("_sheet"):
+            groups.setdefault(_title(r["_sheet"]), []).append(r)
+            continue
+        loc = (r.get("_location") or "").strip()
+        # the tracker's own sheet for this location, when its name has the location in it
+        title = next((t for t in groups if loc and ti._norm(loc) in ti._norm(t)), None)
+        title = title or _title(f"Outstanding WCC - {loc}" if loc else "Outstanding WCC - No location")
+        groups.setdefault(title, []).append(r)
+    return list(groups.items())
 
 
 def _cur_of(r, doc_by_number):
@@ -297,12 +349,39 @@ def _bh_to_paid(r, doc_by_number):
     r["paymentNotes"] = " ".join(str(x) for x in (r.get("bank"), r.get("remark")) if x)
 
 
-def summary(data) -> list:
-    return [{"kind": k, "label": label, "rows": len(data[k]),
-             "fromApp": sum(1 for r in data[k] if r.get("_source") == "App")} for label, k, _ in SHEETS]
+SHEET_BY_KIND = {k: (label, cols) for label, k, cols in SHEETS}
+CUR_SFX = {"USD": "Usd", "NGN": "Ngn"}
 
 
-def excel(data) -> bytes:
+def _cols_for(cols, cur):
+    """Only this currency's money columns (keys ending in Usd / Ngn)."""
+    other = "Ngn" if cur == "USD" else "Usd"
+    return [c for c in cols if not c[1].endswith(other)]
+
+
+def layout(data, tracker_type="INVOICES") -> list:
+    """[(sheet title, kind, columns, rows)] in the tracker's order, for one tracker type."""
+    out = []
+    if tracker_type == "WCC":
+        for title, rows in data.get("_wcc_groups") or [("Outstanding WCC", data["OUT_WCC"])]:
+            out.append((title, "OUT_WCC", SHEET_BY_KIND["OUT_WCC"][1], rows))
+        return out
+    for kind, label in (("SENT_INV", "All Invoices"), ("OUT_INV", "Outstanding Invoices")):
+        for cur in ("USD", "NGN"):
+            out.append((f"{label} {cur}", kind, _cols_for(SHEET_BY_KIND[kind][1], cur),
+                        [r for r in data[kind] if cur in r.get("_currencies", [cur])]))
+    for cur in ("USD", "NGN"):
+        out.append((f"Payment Analysis {cur}", "PAID", _cols_for(SHEET_BY_KIND["PAID"][1], cur),
+                    [r for r in data["PAID"] if cur in r.get("_currencies", [cur])]))
+    return out
+
+
+def summary(data, tracker_type="INVOICES") -> list:
+    return [{"kind": kind, "label": title, "rows": len(rows),
+             "fromApp": sum(1 for r in rows if r.get("_source") == "App")} for title, kind, _, rows in layout(data, tracker_type)]
+
+
+def excel(data, tracker_type="INVOICES") -> bytes:
     from openpyxl import Workbook
     from openpyxl.styles import Alignment, Font, PatternFill
     from openpyxl.utils import get_column_letter
@@ -312,7 +391,7 @@ def excel(data) -> bytes:
     head_fill = PatternFill("solid", fgColor="1F3864")
     app_fill = PatternFill("solid", fgColor="E2EFDA")
     bold_white = Font(bold=True, color="FFFFFF")
-    for label, kind, cols in SHEETS:
+    for label, kind, cols, rows in layout(data, tracker_type):
         ws = wb.create_sheet(label)
         cols = cols + [("Source", "_source", T)]
         for c, (h, _, _) in enumerate(cols, start=1):
@@ -323,7 +402,6 @@ def excel(data) -> bytes:
             first = next(i for i, c in enumerate(cols, start=1) if c[1] == "paymentAdvice")
             ws.merge_cells(start_row=1, start_column=first, end_row=1, end_column=first + 2)
         ws.row_dimensions[1].height = 32
-        rows = data[kind]
         for i, r in enumerate(rows, start=1):
             rr = i + 1
             for c, (_, key, typ) in enumerate(cols, start=1):
@@ -363,7 +441,8 @@ def excel(data) -> bytes:
     return buf.getvalue()
 
 
-def file_name(clients: dict) -> str:
+def file_name(clients: dict, tracker_type="INVOICES") -> str:
     codes = "-".join(sorted(c.code for c in clients.values())) or "TRACKER"
-    return f"{codes} Schedule {today().strftime('%d-%m-%Y')}.xlsx"
+    what = "WCC Schedule" if tracker_type == "WCC" else "Invoice Schedule"
+    return f"{codes} {what} {today().strftime('%d-%m-%Y')}.xlsx"
 

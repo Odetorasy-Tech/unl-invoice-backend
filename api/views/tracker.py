@@ -33,6 +33,27 @@ def _add_missing(data) -> bool:
 MAX_BYTES = 15 * 1024 * 1024
 
 
+def _type(source) -> str:
+    t = str(source.get("trackerType") or "INVOICES").strip().upper()
+    if t not in ti.TRACKER_TYPES:
+        raise ApiError("Pick which tracker this is: the invoice tracker or the WCC tracker.", 400)
+    return t
+
+
+def _split(sheets, tracker_type):
+    """(sheets of this tracker, [names of sheets that belong to the other tracker])"""
+    kinds = ti.TRACKER_TYPES[tracker_type]
+    mine = [s for s in sheets if s[1] in kinds]
+    other = [s[0] for s in sheets if s[1] not in kinds]
+    if not mine:
+        other_type = next(t for t in ti.TRACKER_TYPES if t != tracker_type)
+        found = ", ".join(other) or "none"
+        raise ApiError(
+            f"This file has no {ti.TRACKER_TYPE_LABELS[tracker_type]} sheets (sheets found: {found}). "
+            f"If it is the {ti.TRACKER_TYPE_LABELS[other_type]}, upload it on that tab.", 400)
+    return mine, other
+
+
 def _sheets(request):
     f = request.FILES.get("file")
     if not f:
@@ -57,10 +78,13 @@ def _sheets(request):
 @parser_classes([MultiPartParser, FormParser])
 def preview(request):
     ids = _client_ids(request.data)
+    tracker_type = _type(request.data)
     _, sheets = _sheets(request)
-    items = ti.plan(sheets, ids, _add_missing(request.data))
+    sheets, skipped = _split(sheets, tracker_type)
+    items = ti.plan(sheets, ids, tracker_type == "INVOICES" and _add_missing(request.data))
     return Response({
         "sheets": [{"sheet": s, "kind": k, "label": ti.KIND_LABELS[k], "rows": len(r)} for s, k, r in sheets],
+        "skipped": skipped,
         "changes": sum(len(i["changes"]) for i in items),
         "added": sum(1 for i in items for c in i["changes"] if ": added to the app" in c),
         "notFound": sorted({p for i in items for p in i["problems"]}),
@@ -72,24 +96,30 @@ def preview(request):
 @parser_classes([MultiPartParser, FormParser])
 def do_import(request):
     ids = _client_ids(request.data)
+    tracker_type = _type(request.data)
     name, sheets = _sheets(request)
-    return Response(ti.apply(sheets, name, request.user, ids, _add_missing(request.data)))
+    sheets, _ = _split(sheets, tracker_type)
+    add = tracker_type == "INVOICES" and _add_missing(request.data)
+    return Response(ti.apply(sheets, name, request.user, ids, add, tracker_type))
 
 
 @api_view(["GET"])
 def schedule(request):
     """How many rows each schedule sheet would have, and how many the app adds."""
     ids = _client_ids(request.query_params)
+    tracker_type = _type(request.query_params)
     data = sched.build(ids)
-    return Response({"sheets": sched.summary(data), "fileName": sched.file_name(data["_clients"])})
+    return Response({"sheets": sched.summary(data, tracker_type),
+                     "fileName": sched.file_name(data["_clients"], tracker_type)})
 
 
 @api_view(["GET"])
 def schedule_download(request):
     ids = _client_ids(request.query_params)
+    tracker_type = _type(request.query_params)
     data = sched.build(ids)
-    resp = HttpResponse(sched.excel(data), content_type=XLSX)
-    resp["Content-Disposition"] = f'attachment; filename="{sched.file_name(data["_clients"])}"'
+    resp = HttpResponse(sched.excel(data, tracker_type), content_type=XLSX)
+    resp["Content-Disposition"] = f'attachment; filename="{sched.file_name(data["_clients"], tracker_type)}"'
     return resp
 
 
@@ -113,7 +143,8 @@ def _app_status(matched: str):
 
 @api_view(["GET"])
 def rows(request):
-    qs = TrackerRow.objects.order_by("kind", "customer", "row_number")
+    tracker_type = _type(request.query_params)
+    qs = TrackerRow.objects.filter(kind__in=ti.TRACKER_TYPES[tracker_type]).order_by("kind", "customer", "row_number")
     ids = _client_ids(request.query_params, required=False)
     if ids:
         qs = qs.filter(client_key=ti.client_key(ids))
@@ -129,7 +160,8 @@ def rows(request):
             "invoiceNumbers": r.invoice_numbers, "data": r.data, "app": _app_status(r.matched),
         })
     imports = TrackerImport.objects.order_by("-id")
-    last = next((i for i in imports[:200] if not ids or sorted(i.client_ids or []) == ids), None)
+    last = next((i for i in imports[:200] if (not ids or sorted(i.client_ids or []) == ids)
+                 and (i.counts or {}).get("type", "INVOICES") == tracker_type), None)
     return Response({
         "rows": data,
         "kinds": ti.KIND_LABELS,

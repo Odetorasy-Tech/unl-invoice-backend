@@ -109,7 +109,7 @@ SIGNATURES = [
 ]
 KIND_LABELS = {
     "OUT_INV": "Outstanding invoices",
-    "SENT_INV": "Sent invoices",
+    "SENT_INV": "All invoices",
     "OUT_WCC": "Outstanding WCC",
     "SENT_WCC": "Sent WCC",
     "PAID": "Payment analysis",
@@ -117,6 +117,13 @@ KIND_LABELS = {
     "BH_PAID": "BORR/Helix payment analysis",
 }
 PAYMENT_KINDS = {"PAID", "BH_PAID"}
+
+# the two trackers are uploaded and downloaded separately
+TRACKER_TYPES = {
+    "INVOICES": {"SENT_INV", "OUT_INV", "PAID", "BH_OUT", "BH_PAID"},
+    "WCC": {"OUT_WCC", "SENT_WCC"},
+}
+TRACKER_TYPE_LABELS = {"INVOICES": "invoice tracker", "WCC": "WCC tracker"}
 
 
 def _headers(cells):
@@ -141,16 +148,99 @@ def _headers(cells):
     return out
 
 
-def _kind(headers):
+CUR_WORDS = re.compile(r"\b(naira|ngn|usd|dollars?)\b")
+
+
+def _bare(h: str) -> str:
+    """Header without its currency word: "value of work done naira" -> "value of work done"."""
+    return re.sub(r"\s+", " ", CUR_WORDS.sub(" ", h)).strip()
+
+
+def _header_currency(h: str):
+    if re.search(r"\b(usd|dollars?)\b", h):
+        return "USD"
+    if re.search(r"\b(naira|ngn)\b", h):
+        return "NGN"
+    return None
+
+
+def sheet_currency(title: str, headers) -> str | None:
+    """USD or NGN when the sheet is for one currency only (by its name, else by its money headers)."""
+    t = _norm(title)
+    usd, ngn = bool(re.search(r"\b(usd|dollars?|\$)\b", t)), bool(re.search(r"\b(ngn|naira)\b", t))
+    if usd != ngn:
+        return "USD" if usd else "NGN"
+    curs = {_header_currency(h) for h in headers if h} - {None}
+    return curs.pop() if len(curs) == 1 else None
+
+
+# sheets named like the tracker's own tabs ("All Invoices USD", "Outstanding WCC - Agbami", ...)
+def _kind_from_title(title: str):
+    t = _norm(title)
+    if "payment" in t and "analysis" in t:
+        return "PAID"
+    if "outstanding" in t and "wcc" in t:
+        return "OUT_WCC"
+    if "outstanding" in t and "inv" in t:
+        return "OUT_INV"
+    if "sent" in t and "wcc" in t:
+        return "SENT_WCC"
+    if ("all" in t or "sent" in t) and "inv" in t:
+        return "SENT_INV"
+    return None
+
+
+# BORR/Helix layouts are told apart by their own headers; then the sheet name; then these
+GENERIC_SIGNATURES = [
+    ("PAID", {"amount receivable", "invoice no"}),
+    ("OUT_INV", {"invoice number", "expected payment date", "customer name"}),
+    ("SENT_WCC", {"pfi number"}),
+    ("OUT_WCC", {"rig", "submission date", "customer name"}),
+]
+INVOICE_HEADERS = {"invoice no", "invoice number"}
+
+
+def _kind(headers, title=""):
     hs = set(headers)
     for kind, need in SIGNATURES:
-        if need <= hs:
+        if kind.startswith("BH_") and need <= hs:
             return kind
+    bare = {_bare(h) for h in hs if h}
+    # a header row must at least name the customer or the invoice
+    if not (bare & ({"customer name", "name"} | INVOICE_HEADERS)):
+        return None
+    by_title = _kind_from_title(title)
+    if by_title:
+        return by_title
+    for kind, need in GENERIC_SIGNATURES:
+        if need <= bare:
+            return kind
+    if {"customer name", "value of work done"} <= bare:
+        return "SENT_INV" if bare & INVOICE_HEADERS else "OUT_WCC"
+    return None
+
+
+# money headers without a currency word: the sheet's currency decides the field
+BARE_MONEY = {
+    "value of work done": "value", "invoiced amount submitted": "invoiced", "invoiced amount": "invoiced",
+    "amount receivable": "net", "net amount receivable": "net", "vat": "vat", "wht": "wht", "ncd": "ncd",
+}
+
+
+def _field_for(h, fields, cur):
+    if h in fields:
+        return fields[h]
+    base = _bare(h)
+    if base in fields:
+        return fields[base]
+    if cur and base in BARE_MONEY:
+        return BARE_MONEY[base] + ("Usd" if cur == "USD" else "Ngn")
     return None
 
 
 def read_workbook(data: bytes):
-    """[(sheet name, kind, [row dict])] for every sheet that looks like a tracker sheet."""
+    """[(sheet name, kind, [row dict])] for every sheet that looks like a tracker sheet.
+    One-currency sheets ("All Invoices USD") put "_currency" on each row."""
     from openpyxl import load_workbook
 
     wb = load_workbook(io.BytesIO(data), read_only=True, data_only=True)
@@ -159,17 +249,19 @@ def read_workbook(data: bytes):
         rows = list(ws.iter_rows(values_only=True))
         for i, cells in enumerate(rows[:20]):
             headers = _headers(cells)
-            kind = _kind(headers)
+            kind = _kind(headers, ws.title)
             if not kind:
                 continue
             fields = {**COMMON, **SPECS[kind]}
+            cur = sheet_currency(ws.title, headers) if not kind.startswith("BH_") else None
+            cols = [(h, _field_for(h, fields, cur)) for h in headers]
             parsed = []
             for cells2 in rows[i + 1:]:
                 r = {}
-                for h, v in zip(headers, cells2, strict=False):
-                    if h in fields and v not in (None, ""):
-                        r[fields[h]] = v
-                        if fields[h] in ("invoiceAmount", "gross", "vat") and h.endswith((" usd", " ngn")):
+                for (h, f), v in zip(cols, cells2, strict=False):
+                    if f and v not in (None, "") and f not in r:
+                        r[f] = v
+                        if f in ("invoiceAmount", "gross", "vat") and h.endswith((" usd", " ngn")):
                             r["currency"] = h[-3:].upper()
                 _split_remarks(r)
                 # skip blank and total lines
@@ -177,6 +269,8 @@ def read_workbook(data: bytes):
                     continue
                 if str(r.get("customer", "")).strip().lower() in {"total", "grand total", "sub total", "subtotal"}:
                     continue
+                if cur:
+                    r["_currency"] = cur
                 parsed.append(r)
             out.append((ws.title, kind, parsed))
             break
@@ -503,11 +597,13 @@ def plan(sheets, client_ids=None, add_missing=False):
     return out
 
 
-def apply(sheets, filename, user, client_ids=None, add_missing=False) -> dict:
-    """Saves every row and applies the changes. Returns counts."""
+def apply(sheets, filename, user, client_ids=None, add_missing=False, tracker_type="INVOICES") -> dict:
+    """Saves every row and applies the changes. Returns counts.
+    Only the rows of this tracker type are replaced: the WCC tracker never touches invoice rows."""
     client_ids = {int(i) for i in client_ids or []}
     key = client_key(client_ids)
-    counts = {"rows": 0, "added": 0, "sentDates": 0, "dueDates": 0, "payments": 0, "notFound": 0, "otherClient": 0}
+    type_kinds = TRACKER_TYPES[tracker_type]
+    counts = {"type": tracker_type, "rows": 0, "added": 0, "sentDates": 0, "dueDates": 0, "payments": 0, "notFound": 0, "otherClient": 0}
     with transaction.atomic():
         if add_missing:
             # first, so the rows below find them and fill in sent dates, due dates and payments
@@ -517,13 +613,17 @@ def apply(sheets, filename, user, client_ids=None, add_missing=False) -> dict:
             client_ids=sorted(client_ids),
         )
         if key:
-            # a re-upload for the same client(s) replaces their earlier tracker
-            TrackerRow.objects.filter(client_key=key).delete()
-        for sheet, kind, rows in sheets:
-            if not key:
-                customers = {_text(r.get("customer")).upper() for r in rows if r.get("customer")}
-                # no client picked: replace this sheet's earlier rows for the same customers
+            # a re-upload for the same client(s) replaces their earlier tracker of the same type
+            TrackerRow.objects.filter(client_key=key, kind__in=type_kinds).delete()
+        if not key:
+            # no client picked: replace earlier rows of the same kind for the same customers
+            # (once per kind: a tracker has a USD and an NGN sheet of each kind)
+            by_kind = {}
+            for _sheet, kind, rows in sheets:
+                by_kind.setdefault(kind, set()).update(_text(r.get("customer")).upper() for r in rows if r.get("customer"))
+            for kind, customers in by_kind.items():
                 TrackerRow.objects.filter(kind=kind, customer_key__in=customers, client_key="").delete()
+        for sheet, kind, rows in sheets:
             for n, r in enumerate(rows, start=1):
                 numbers = invoice_numbers(r.get("invoiceNumber"))
                 matched = []
