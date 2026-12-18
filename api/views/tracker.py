@@ -88,6 +88,8 @@ def preview(request):
         "changes": sum(len(i["changes"]) for i in items),
         "added": sum(1 for i in items for c in i["changes"] if ": added to the app" in c),
         "notFound": sorted({p for i in items for p in i["problems"]}),
+        "keptPaid": sorted({k for i in items for k in i.get("kept", [])}),
+        "unpaid": sum(1 for i in items for c in i["changes"] if ": marked unpaid" in c),
         "items": [i for i in items if i["changes"]][:500],
     })
 

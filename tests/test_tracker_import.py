@@ -12,7 +12,7 @@ SRC = (pathlib.Path(__file__).resolve().parents[1] / "api" / "lib" / "tracker_im
 def _load():
     code = re.sub(r"^from api\.models import \([^)]*\)\n", "", SRC, flags=re.M | re.S)
     code = re.sub(r"^from (django|api)[^\n]*\n", "", code, flags=re.M)
-    ns = {"__name__": "ti", **{n: object for n in ("DebitNote", "DebitNotePayment", "Invoice", "InvoicePayment", "LocationInvoice", "LocationInvoicePayment", "TrackerImport", "TrackerRow")}}
+    ns = {"__name__": "ti", **{n: object for n in ("DebitNote", "DebitNotePayment", "Invoice", "InvoicePayment", "LocationInvoice", "LocationInvoicePayment", "Receipt", "TrackerImport", "TrackerRow")}}
     exec(compile(code, "tracker_import.py", "exec"), ns)
     return ns
 
@@ -112,3 +112,17 @@ def test_new_invoice_from_tracker_rows():
 
     v, why = ns["new_invoice"]("OUT_INV", {"invoicedNgn": 5, "invoicedUsd": 5}, "UNLX260101", {5})
     assert v is None and "both" in why
+
+
+def test_paid_on_upload_and_outstanding_rows():
+    ns = _load()
+    sheets = [
+        ("Outstanding Invoices USD", "OUT_INV", [{"invoiceNumber": "UNLA260101"}]),
+        ("Payment Analysis USD", "PAID", [{"invoiceNumber": "UNLA260102", "status": "PAID"},
+                                          {"invoiceNumber": "UNLA260103", "status": "Part paid"}]),
+    ]
+    assert ns["paid_on_upload"](sheets) == {"UNLA260102"}
+    assert ns["_outstanding_row"]("OUT_INV", {})
+    assert not ns["_outstanding_row"]("PAID", {})
+    assert ns["_outstanding_row"]("BH_OUT", {"paymentDate": None})
+    assert not ns["_outstanding_row"]("BH_OUT", {"paymentDate": "2026-12-10"})

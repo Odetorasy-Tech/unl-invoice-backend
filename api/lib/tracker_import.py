@@ -34,6 +34,7 @@ from api.models import (
     InvoicePayment,
     LocationInvoice,
     LocationInvoicePayment,
+    Receipt,
     TrackerImport,
     TrackerRow,
 )
@@ -390,6 +391,74 @@ def _is_paid_row(kind, r):
     return False
 
 
+# ---------------------------------------------------------------- regularisation: outstanding on the tracker
+
+
+def _outstanding_row(kind, r) -> bool:
+    return kind == "OUT_INV" or (kind == "BH_OUT" and not _is_paid_row("BH_OUT", r))
+
+
+def paid_on_upload(sheets) -> set:
+    """Invoice numbers shown as paid on any sheet of this upload (those are never marked unpaid)."""
+    out = set()
+    for _sheet, kind, rows in sheets:
+        for r in rows:
+            if (kind in PAYMENT_KINDS or kind == "BH_OUT") and _is_paid_row(kind, r):
+                out.update(invoice_numbers(r.get("invoiceNumber")))
+    return out
+
+
+def unpaid_check(doc_type, obj):
+    """
+    The tracker says this document is outstanding. Returns (action, message):
+      ("unpay", msg)  paid in the app with no payment advice: it will be marked unpaid
+      ("keep", msg)   paid in the app but a payment advice exists, or paid through a bank receipt: left alone
+      (None, "")      not paid in the app: nothing to do
+    """
+    if not getattr(obj, "paid", False):
+        return None, ""
+    number = getattr(obj, "invoice_number", None) or getattr(obj, "debit_note_number", "")
+    advice = (getattr(obj, "payment_advice_number", None) or "").strip()
+    if advice:
+        return "keep", f"{number}: outstanding on the tracker but kept paid (payment advice {advice})"
+    model, fk = PAYMENT_MODEL[doc_type]
+    pays = list(model.objects.filter(**{fk: obj.id}))
+    receipt_ids = {p.receipt_id for p in pays if p.receipt_id}
+    if receipt_ids:
+        with_advice = [r.payment_advice_number for r in Receipt.objects.filter(id__in=receipt_ids) if r.payment_advice_number]
+        if with_advice:
+            return "keep", f"{number}: outstanding on the tracker but kept paid (payment advice {with_advice[0]})"
+        return "keep", (f"{number}: outstanding on the tracker, but it was paid through a bank receipt on Receive Payment. "
+                        "Undo it there if that payment was wrong.")
+    total = sum((p.gross_amount or ZERO for p in pays), ZERO)
+    removed = f", {len(pays)} payment record(s) of {total:,.2f} removed" if pays else ""
+    return "unpay", f"{number}: marked unpaid (outstanding on the tracker, no payment advice){removed}"
+
+
+def _unpay(doc_type, obj, counts):
+    model, fk = PAYMENT_MODEL[doc_type]
+    pays = list(model.objects.filter(**{fk: obj.id}))
+    number = getattr(obj, "invoice_number", None) or getattr(obj, "debit_note_number", "")
+    # kept on the import record, so a wrong regularisation can be put back by hand
+    counts.setdefault("unpaidDetails", []).append({
+        "documentType": doc_type, "id": obj.id, "number": number,
+        "payments": [{"date": p.payment_date, "gross": float(p.gross_amount or 0), "net": float(p.net_amount_received or 0),
+                      "wht": float(p.wht_amount or 0), "ncd": float(p.ncd_amount or 0), "reference": p.reference or ""}
+                     for p in pays],
+    })
+    model.objects.filter(id__in=[p.id for p in pays]).delete()
+    obj.paid = False
+    fields = ["paid"]
+    if hasattr(obj, "paid_date"):
+        obj.paid_date = None
+        fields.append("paid_date")
+    if hasattr(obj, "updated_at"):
+        obj.updated_at = timezone.now()
+        fields.append("updated_at")
+    obj.save(update_fields=fields)
+    counts["unpaid"] = counts.get("unpaid", 0) + 1
+
+
 # ---------------------------------------------------------------- invoices missing from the app
 
 INVOICE_KINDS = {"OUT_INV", "PAID", "BH_OUT", "BH_PAID"}
@@ -558,12 +627,13 @@ def plan(sheets, client_ids=None, add_missing=False):
     client_ids = {int(i) for i in client_ids or []}
     new, new_problems = missing_invoices(sheets, client_ids) if add_missing else ({}, [])
     added_note = set()
+    paid_here = paid_on_upload(sheets)
     out = []
     for sheet, kind, rows in sheets:
         for n, r in enumerate(rows, start=1):
             item = {"sheet": sheet, "kind": kind, "row": n, "customer": _text(r.get("customer")),
                     "invoiceNumbers": invoice_numbers(r.get("invoiceNumber")), "changes": [], "problems": [],
-                    "matches": []}
+                    "matches": [], "kept": []}
             for number in item["invoiceNumbers"]:
                 doc_type, obj = _find(number)
                 if not obj and number in new:
@@ -587,6 +657,12 @@ def plan(sheets, client_ids=None, add_missing=False):
                 expected = _date(r.get("expectedDate"))
                 if expected and hasattr(obj, "due_date") and not obj.due_date:
                     item["changes"].append(f"{number}: due date {expected}")
+                if _outstanding_row(kind, r) and number not in paid_here:
+                    action, msg = unpaid_check(doc_type, obj)
+                    if action == "unpay":
+                        item["changes"].append(msg)
+                    elif action == "keep":
+                        item["kept"].append(msg)
                 if kind in PAYMENT_KINDS or kind == "BH_OUT":
                     if _is_paid_row(kind, r):
                         model, fk = PAYMENT_MODEL[doc_type]
@@ -603,7 +679,7 @@ def apply(sheets, filename, user, client_ids=None, add_missing=False, tracker_ty
     client_ids = {int(i) for i in client_ids or []}
     key = client_key(client_ids)
     type_kinds = TRACKER_TYPES[tracker_type]
-    counts = {"type": tracker_type, "rows": 0, "added": 0, "sentDates": 0, "dueDates": 0, "payments": 0, "notFound": 0, "otherClient": 0}
+    counts = {"type": tracker_type, "rows": 0, "added": 0, "sentDates": 0, "dueDates": 0, "payments": 0, "unpaid": 0, "notFound": 0, "otherClient": 0}
     with transaction.atomic():
         if add_missing:
             # first, so the rows below find them and fill in sent dates, due dates and payments
@@ -623,6 +699,7 @@ def apply(sheets, filename, user, client_ids=None, add_missing=False, tracker_ty
                 by_kind.setdefault(kind, set()).update(_text(r.get("customer")).upper() for r in rows if r.get("customer"))
             for kind, customers in by_kind.items():
                 TrackerRow.objects.filter(kind=kind, customer_key__in=customers, client_key="").delete()
+        paid_here = paid_on_upload(sheets)
         for sheet, kind, rows in sheets:
             for n, r in enumerate(rows, start=1):
                 numbers = invoice_numbers(r.get("invoiceNumber"))
@@ -637,6 +714,9 @@ def apply(sheets, filename, user, client_ids=None, add_missing=False, tracker_ty
                         continue
                     matched.append(f"{doc_type}:{obj.id}")
                     _update_doc(kind, r, doc_type, obj, counts, imp.id)
+                    if _outstanding_row(kind, r) and number not in paid_here:
+                        if unpaid_check(doc_type, obj)[0] == "unpay":
+                            _unpay(doc_type, obj, counts)
                 TrackerRow.objects.create(
                     tracker_import_id=imp.id, kind=kind, sheet_name=sheet[:100], row_number=n,
                     customer=_text(r.get("customer"))[:200], customer_key=_text(r.get("customer")).upper()[:200],
