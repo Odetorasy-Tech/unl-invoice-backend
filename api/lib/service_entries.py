@@ -118,38 +118,40 @@ def effective_amounts(se, invs) -> dict:
 
 def wcc_summary(w: Wcc, ses=None) -> dict:
     """
-    Per currency:
-      wcc        WCC value
-      se         total of its SEs
-      coveredIn  excess from other WCCs applied to this one
-      remaining  value still to be covered by SEs  (wcc - se - coveredIn, not below 0)
-      excess     SEs above the WCC                 (se - wcc, not below 0)
-      appliedOut excess already used on other WCCs
-      available  excess still free to apply        (excess - appliedOut)
+    Per currency, from the reconciliation (SE covers):
+      wcc        what the WCC needs (its currency split)
+      se         total of its own SEs
+      covered    covered so far (its own SEs, other SEs' excess, older excess records)
+      coveredIn  of that, covered by other SEs' excess
+      remaining  still to cover
+      excess     its own SEs' money left over, once this WCC is fully covered
+      appliedOut its own SEs' excess already used on other WCCs
+      available  excess still free to use
     """
+    from api.lib import reconcile
+
     ses = ses if ses is not None else list(ServiceEntry.objects.filter(wcc_id=w.id))
-    out_apps = list(WccExcessApplication.objects.filter(from_wcc_id=w.id))
-    in_apps = list(WccExcessApplication.objects.filter(to_wcc_id=w.id))
-    totals = {"USD": _dec(w.total_usd), "NGN": _dec(w.total_ngn)}
-    by_se = invoices_by_se([s.se_number for s in ses])
-    eff = [effective_amounts(s, by_se.get(s.se_number, [])) for s in ses]
-    # Each currency is its own amount: a two-currency WCC is covered by SE amounts
-    # (or the invoices) in USD and in NGN separately.
-    se_sums = {c: sum((e[c] or ZERO for e in eff), ZERO) for c in CURRENCIES}
+    bal = reconcile.wcc_balance(w)
+    done = reconcile.fully_covered(bal)
     result = {}
+    se_bals = [reconcile.se_balance(s) for s in ses]
+    out_rows = list(reconcile.active(se_id__in=[s.id for s in ses], kind="EXCESS"))
+    legacy_out = list(WccExcessApplication.objects.filter(from_wcc_id=w.id))
     for c in CURRENCIES:
-        se_sum = se_sums[c]
-        covered_in = sum((a.amount for a in in_apps if a.currency == c), ZERO)
-        applied_out = sum((a.amount for a in out_apps if a.currency == c), ZERO)
-        excess = max(se_sum - totals[c], ZERO)
+        se_sum = sum((b[c]["amount"] for b in se_bals), ZERO)
+        left = sum((b[c]["left"] for b in se_bals), ZERO)
+        applied_out = sum((r.se_amount for r in out_rows if r.se_currency == c), ZERO) + sum(
+            (a.amount for a in legacy_out if a.currency == c), ZERO)
+        excess = (left + applied_out) if done else ZERO
         result[c] = {
-            "wcc": float(totals[c]),
+            "wcc": float(bal[c]["needed"]),
             "se": float(se_sum),
-            "coveredIn": float(covered_in),
-            "remaining": float(max(totals[c] - se_sum - covered_in, ZERO)),
+            "covered": float(bal[c]["covered"]),
+            "coveredIn": float(bal[c]["excess"] + bal[c]["legacy"]),
+            "remaining": float(bal[c]["outstanding"]),
             "excess": float(excess),
             "appliedOut": float(applied_out),
-            "available": float(max(excess - applied_out, ZERO)),
+            "available": float(left if done else ZERO),
         }
     return result
 

@@ -13,7 +13,7 @@ def _sched():
     ti = types.SimpleNamespace(**{k: v for k, v in _load().items() if not k.startswith("__")})
     code = re.sub(r"^from api\.models import \([^)]*\)\n", "", SRC, flags=re.M | re.S)
     code = re.sub(r"^from (django|api)[^\n]*\n", "", code, flags=re.M)
-    ns = {"__name__": "sched", "ti": ti, "se_lib": None, "_description": None, "invoice_amount_due": None,
+    ns = {"__name__": "sched", "ti": ti, "se_lib": None, "reconcile": None, "_description": None, "invoice_amount_due": None,
           "today": date.today}
     exec(compile(code, "tracker_schedule.py", "exec"), ns)
     return ns, ti

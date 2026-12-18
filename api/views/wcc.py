@@ -16,6 +16,7 @@ from api.lib.serial import dec
 from api.lib.validate import int_param, parse
 from api.lib import doc_processing
 from api.lib.pdf_optimize import NOT_ALLOWED, allowed
+from api.lib import reconcile, wcc_currency
 from api.models import ServiceEntry, Wcc, WccDocument, WccLineItem
 
 VENDOR_NAME = "Uniterm Nigeria Limited"
@@ -31,7 +32,8 @@ LINE_FIELDS = {
 NUMERIC_LINE_FIELDS = {
     "quantity", "actual_qty", "split_percent", "effective_qty", "rate_usd", "rate_ngn", "amount_usd", "amount_ngn"
 }
-NUMERIC_HEADER_FIELDS = {"total_usd", "total_ngn"}
+NUMERIC_HEADER_FIELDS = {"total_usd", "total_ngn", "split_percent"}
+COMPUTED_HEADER_FIELDS = {"fx_rate", "fx_rate_date", "alloc_usd", "alloc_ngn"}  # worked out, never typed
 
 
 def _num_or_none(value):
@@ -67,7 +69,7 @@ def validate_line_roles(wcc_type, items):
 def _header_values(data):
     out = {}
     for key, attname in HEADER_FIELDS.items():
-        if key in data:
+        if key in data and attname not in COMPUTED_HEADER_FIELDS:
             value = data[key]
             out[attname] = _num_or_none(value) if attname in NUMERIC_HEADER_FIELDS else value
     return out
@@ -111,18 +113,25 @@ def wccs(request):
         if client_id:
             qs = qs.filter(client_id=client_id)
         items = list(qs)
-        statuses = se_lib.wcc_statuses(items)
+        # coverage by SEs (reconciliation); once covered, whether its invoices are out / paid
+        cover = reconcile.statuses(items)
+        billing = se_lib.wcc_statuses(items)
+        labels = {**reconcile.STATUS_LABELS, "INVOICED": "Invoiced", "PAID": "Paid"}
         data = []
         for w in items:
             r = wcc_row(w)
-            r["seStatus"] = statuses.get(w.id, "NO_SE")
-            r["seStatusLabel"] = se_lib.STATUS_LABELS[r["seStatus"]]
+            st = cover.get(w.id, "NO_SE")
+            if st == "COVERED" and billing.get(w.id) in ("INVOICED", "PAID"):
+                st = billing[w.id]
+            r["seStatus"] = st
+            r["seStatusLabel"] = labels[st]
             data.append(r)
         if request.query_params.get("seStatus"):
             data = [r for r in data if r["seStatus"] == request.query_params["seStatus"]]
         return Response(data)
 
     data = dict(request.data)
+    from_se_id = data.pop("fromSeId", None)  # creating the missing WCC of an SE
     items = [i for i in (data.pop("lineItems", None) or []) if has_line_data(i)]
     if not items:
         raise ApiError("At least one line item with data is required", 400)
@@ -132,10 +141,24 @@ def wccs(request):
     values = _header_values(data)
     if not values.get("client_id"):
         raise ApiError("Failed to create WCC", 400)
+    if not values.get("location_id"):
+        raise ApiError("Pick the location this WCC is for.", 400)
     values["wcc_number"] = values.get("wcc_number") or f"WCC-{int(timezone.now().timestamp() * 1000)}"
     values["wcc_type"] = values.get("wcc_type") or "NORMAL"
+    w = Wcc(**values, vendor_name=VENDOR_NAME)
+    wcc_currency.apply(w, refresh_rate=True)
     with transaction.atomic():
-        w = Wcc.objects.create(**values, vendor_name=VENDOR_NAME)
+        se = None
+        if from_se_id:
+            se = ServiceEntry.objects.select_for_update().filter(id=from_se_id).first()
+            if not se:
+                raise ApiError("That SE no longer exists. Refresh the page.", 404)
+            if se.wcc_id:
+                raise ApiError(f"SE {se.se_number} already has a WCC. Use that one instead of creating another.", 400)
+        w.save(force_insert=True)
+        if se is not None:
+            se.wcc_id, se.client_id = w.id, se.client_id or w.client_id
+            se.save(update_fields=["wcc_id", "client_id"])
         WccLineItem.objects.bulk_create([_line(i, w.id) for i in items])
     return Response(wcc_row(w), status=201)
 
@@ -153,9 +176,15 @@ def wcc_item(request, wcc_id):
 
     data = dict(request.data)
     items = data.pop("lineItems", None)
+    refresh_rate = bool(data.pop("refreshRate", False))
     with transaction.atomic():
+        old_location = w.location_id
         for attname, value in _header_values(data).items():
             setattr(w, attname, value)
+        if not w.location_id:
+            raise ApiError("Pick the location this WCC is for.", 400)
+        # a new location (or a first split) takes that location's current rate
+        wcc_currency.apply(w, refresh_rate=refresh_rate or w.location_id != old_location)
         w.vendor_name = VENDOR_NAME
         w.updated_at = timezone.now()
         w.save()

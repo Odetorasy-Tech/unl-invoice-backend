@@ -8,6 +8,7 @@ from rest_framework import serializers
 from rest_framework.decorators import api_view
 from rest_framework.response import Response
 
+from api.lib import reconcile
 from api.lib import service_entries as se_lib
 from api.lib.errors import ApiError
 from api.lib.validate import int_param, parse
@@ -225,6 +226,7 @@ def wcc_service_entries(request, wcc_id):
         "serviceEntries": _serialize(ses),
         "excessUsed": [_app_json(a, wccs) for a in apps if a.from_wcc_id == w.id],
         "excessReceived": [_app_json(a, wccs) for a in apps if a.to_wcc_id == w.id],
+        "reconcile": reconcile.wcc_view(w),
     })
 
 
@@ -237,7 +239,8 @@ class ExcessBody(serializers.Serializer):
 
 @api_view(["POST"])
 def apply_excess(request, wcc_id):
-    """Uses part of this WCC's SE excess to cover another WCC."""
+    """Old way of moving excess. New excess is recorded per SE on the Reconcile page."""
+    raise ApiError("Excess is now applied from the Reconcile page: open the SE, tick the WCC to cover, and save.", 400)
     b = parse(ExcessBody, request.data)
     with transaction.atomic():
         w = Wcc.objects.select_for_update().filter(id=wcc_id).first()

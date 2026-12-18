@@ -166,6 +166,9 @@ class Location(Unmanaged):
     # who WCCs for this location are emailed to (empty = the client's usual recipients). Migration 0020.
     wcc_to_emails = models.JSONField(null=True, blank=True)
     wcc_cc_emails = models.JSONField(null=True, blank=True)
+    # naira per 1 US dollar for this location (migration 0025); every change kept in LocationExchangeRate
+    exchange_rate = models.DecimalField(max_digits=20, decimal_places=4, null=True, blank=True)
+    exchange_rate_date = models.DateField(null=True, blank=True)
     created_at = models.DateTimeField(default=timezone.now)
     updated_at = models.DateTimeField(null=True, blank=True)
 
@@ -333,6 +336,10 @@ class Invoice(Unmanaged):
     # pro forma: no bank details, own numbering (UNL<code>PF...), kept out of SAP/reports/tracking.
     # Column added by migration 0014 (RunSQL).
     is_proforma = models.BooleanField(default=False)
+    # SAP choices (migration 0024): one sales unit for the whole invoice; products per line live in
+    # line_items[i]["sapProduct"]; the service-charge line's product here. Empty = automatic.
+    sap_sales_unit = models.TextField(null=True, blank=True)
+    sap_markup_product = models.TextField(null=True, blank=True)
     # "TRACKER" when added from an uploaded offline tracker. Column added by migration 0019 (RunSQL).
     source = models.TextField(null=True, blank=True)
     created_at = models.DateTimeField(default=timezone.now)
@@ -397,6 +404,9 @@ class LocationInvoice(Unmanaged):
     # Added by migration 0001 (ALTER TABLE): SAP references, like general invoices have.
     sap_sales_order_number = models.TextField(null=True, blank=True)
     sap_invoice_number = models.TextField(null=True, blank=True)
+    # SAP choices (migration 0024). Empty = the location defaults.
+    sap_sales_unit = models.TextField(null=True, blank=True)
+    sap_product = models.TextField(null=True, blank=True)
     created_at = models.DateTimeField(default=timezone.now)
     updated_at = models.DateTimeField(null=True, blank=True)
 
@@ -522,7 +532,17 @@ class Wcc(Unmanaged):
     prepared_by_title = models.TextField(null=True, blank=True)
     invoicing_source_type = models.CharField(max_length=20, null=True, blank=True)
     invoicing_source_date = models.TextField(null=True, blank=True)
-    location_id = models.IntegerField(null=True, blank=True)  # rig rate / catering WCCs. Migration 0020.
+    location_id = models.IntegerField(null=True, blank=True)  # every WCC belongs to a location. Migration 0020.
+    # Currency (migration 0025): the WCC value is in value_currency; split_percent of it goes to the
+    # other currency at fx_rate (naira per dollar, the location's rate when it was worked out).
+    # alloc_usd / alloc_ngn = what must be covered in each currency (kept for history).
+    value_currency = models.TextField(null=True, blank=True)  # USD | NGN; empty = older WCC (totals as typed)
+    split_enabled = models.BooleanField(default=False)
+    split_percent = models.DecimalField(max_digits=7, decimal_places=4, null=True, blank=True)
+    fx_rate = models.DecimalField(max_digits=20, decimal_places=4, null=True, blank=True)
+    fx_rate_date = models.DateField(null=True, blank=True)
+    alloc_usd = models.DecimalField(max_digits=20, decimal_places=2, null=True, blank=True)
+    alloc_ngn = models.DecimalField(max_digits=20, decimal_places=2, null=True, blank=True)
     created_at = models.DateTimeField(default=timezone.now)
     updated_at = models.DateTimeField(null=True, blank=True)
 
@@ -1059,3 +1079,47 @@ class Receipt(models.Model):
 
     class Meta:
         db_table = "receipts"
+
+
+class LocationExchangeRate(models.Model):
+    """Every exchange rate a location has had (naira per 1 US dollar)."""
+
+    id = models.AutoField(primary_key=True)
+    location_id = models.IntegerField(db_index=True)
+    rate = models.DecimalField(max_digits=20, decimal_places=4)
+    effective_date = models.DateField()
+    note = models.TextField(blank=True, default="")
+    created_by_user_id = models.TextField(blank=True, default="")
+    created_at = models.DateTimeField(default=timezone.now)
+
+    class Meta:
+        db_table = "location_exchange_rates"
+
+
+class SeCoverage(models.Model):
+    """
+    Part (or all) of an SE used to cover a WCC. DIRECT = the SE's own WCC;
+    EXCESS = what the SE had left after its own WCC was covered, used on another
+    WCC (that WCC is then paid on arrival: no invoice). The SE amount and the
+    WCC amount differ only when one currency covers the other (fx_rate =
+    naira per dollar used). Reversing keeps the row (reversed_at) for history.
+    """
+
+    id = models.AutoField(primary_key=True)
+    se_id = models.IntegerField(db_index=True)
+    wcc_id = models.IntegerField(db_index=True)
+    kind = models.CharField(max_length=10)  # DIRECT | EXCESS
+    se_currency = models.CharField(max_length=3)
+    se_amount = models.DecimalField(max_digits=20, decimal_places=2)
+    wcc_currency = models.CharField(max_length=3)
+    wcc_amount = models.DecimalField(max_digits=20, decimal_places=2)
+    fx_rate = models.DecimalField(max_digits=20, decimal_places=4, null=True, blank=True)
+    note = models.TextField(blank=True, default="")
+    created_by_user_id = models.TextField(blank=True, default="")
+    created_at = models.DateTimeField(default=timezone.now)
+    reversed_at = models.DateTimeField(null=True, blank=True)
+    reversed_by_user_id = models.TextField(blank=True, default="")
+    reverse_reason = models.TextField(blank=True, default="")
+
+    class Meta:
+        db_table = "se_coverages"

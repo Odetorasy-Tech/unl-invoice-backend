@@ -17,7 +17,7 @@ from collections import Counter
 from datetime import date
 from decimal import Decimal
 
-from api.lib import service_entries as se_lib
+from api.lib import reconcile
 from api.lib import tracker_import as ti
 from api.lib.tracking import _description, invoice_amount_due, today
 from api.models import (
@@ -250,7 +250,7 @@ def build(client_ids) -> dict:
     # WCCs
     wccs = list(Wcc.objects.filter(client_id__in=client_ids).order_by("created_at"))
     sent_dates = _wcc_sent_dates({w.id for w in wccs})
-    statuses = se_lib.wcc_statuses(wccs)
+    statuses = reconcile.statuses(wccs)
 
     def on_tracker(rows, w):
         return any((_close(r.get("valueNgn"), w.total_ngn) or not w.total_ngn)
@@ -264,7 +264,7 @@ def build(client_ids) -> dict:
         sent = sent_dates.get(w.id)
         if sent and not on_tracker(sent_wcc, w):
             sent_wcc.append(_wcc_row(w, customer(w), sent))
-        if statuses.get(w.id) in ("NO_SE", "PARTLY_SE") and not on_tracker(out_wcc, w):
+        if statuses.get(w.id) in ("NO_SE", "SE_UNRECONCILED", "PARTLY_COVERED") and not on_tracker(out_wcc, w):
             out_wcc.append(_wcc_row(w, customer(w), sent))
     for r in sent_wcc:
         if r["_source"] == "Tracker":

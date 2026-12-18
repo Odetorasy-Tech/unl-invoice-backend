@@ -57,6 +57,8 @@ class Planned:
     order: SalesOrder | None
     problems: list
     warnings: list = field(default_factory=list)
+    suggested_date: date | None = None  # bulk posting: period month-end, or the day it was made
+    chosen_by_hand: bool = False  # sales unit / products picked on the invoice
 
     def as_json(self):
         o = self.order
@@ -67,6 +69,8 @@ class Planned:
             "clientName": self.client_name,
             "problems": self.problems,
             "warnings": self.warnings,
+            "suggestedDate": self.suggested_date.isoformat() if self.suggested_date else None,
+            "chosenByHand": self.chosen_by_hand,
             "salesOrder": None
             if o is None
             else {
@@ -109,6 +113,45 @@ def _load_units():
 
 def _unit_of(product_code: str) -> str:
     return _UNITS.get((product_code or "").strip(), "")
+
+
+MONTHS = ["JANUARY", "FEBRUARY", "MARCH", "APRIL", "MAY", "JUNE", "JULY", "AUGUST", "SEPTEMBER", "OCTOBER",
+          "NOVEMBER", "DECEMBER"]
+
+
+def _period_month(period):
+    """(year, month) of 'NOVEMBER 2026' / 'Nov 2026', else None."""
+    parts = (period or "").replace(",", " ").split()
+    if len(parts) < 2 or not parts[-1].isdigit():
+        return None
+    name = next((i for i, m in enumerate(MONTHS, start=1) if m.startswith(parts[0].upper()[:3])), None)
+    return (int(parts[-1]), name) if name else None
+
+
+def bulk_posting_date(inv) -> date:
+    """
+    Bulk posting rule (per invoice):
+      made in a later month than its period -> last day of the period month
+        (a November invoice made in December posts on 30 November)
+      made in the period month              -> the day it was made
+    Without a readable period: the invoice date (or month-end) as before.
+    """
+    made = inv.created_at.astimezone(LAGOS).date() if inv.created_at else datetime.now(LAGOS).date()
+    pm = _period_month(getattr(inv, "period", None))
+    if not pm:
+        return auto_posting_date(inv.invoice_date)
+    year, month = pm
+    if (made.year, made.month) > (year, month):
+        return date(year, month, calendar.monthrange(year, month)[1])
+    return made
+
+
+def _check_units(sales_unit, products, problems):
+    """One sales unit per invoice: every product must belong to it."""
+    for p in products:
+        unit = _unit_of(p)
+        if unit and sales_unit and unit != sales_unit:
+            problems.append(f"Product {p} belongs to sales unit {unit}, but this invoice is in {sales_unit}")
 
 
 def auto_posting_date(invoice_date, today: date | None = None) -> date:
@@ -176,24 +219,54 @@ def _plan_invoice(inv: Invoice, client: Client, cfg, glob: SapSettings, posting_
     if cfg is None or not cfg.account_id:
         problems.append(f"No SAP account ID for client {client.code}")
     shape = invoice_shape(inv)
-    products = []
-    if cfg is not None:
-        main, markup, direct = cfg.main_product, cfg.markup_product, cfg.no_markup_product or cfg.main_product
+    lines = [li or {} for li in (inv.line_items or [])]
+    by_hand = bool(inv.sap_sales_unit or inv.sap_markup_product or any(li.get("sapProduct") for li in lines))
+    main = cfg.main_product if cfg else ""
+    markup = (inv.sap_markup_product or (cfg.markup_product if cfg else "") or "").strip()
+    direct = (cfg.no_markup_product or cfg.main_product) if cfg else ""
+    factor = (Decimal(str(inv.split_percent)) / 100) if inv.is_split and inv.split_percent else Decimal(1)
+    pairs = []  # (product, amount)
+    if any(li.get("sapProduct") for li in lines):
+        # products picked per line: one sales order item per product, lines of the same product added up
+        default = (main if shape == "with_markup" else direct) or ""
+        grouped = {}
+        for n, li in enumerate(lines, start=1):
+            prod = (li.get("sapProduct") or default or "").strip()
+            if not prod:
+                problems.append(f"Line {n} has no SAP product (pick one on the invoice)")
+                continue
+            amt = Decimal(str(li.get("amount") or 0))
+            grouped[prod] = grouped.get(prod, Decimal(0)) + amt
+        pairs = [(p, round2(a * factor)) for p, a in grouped.items()]
         if shape == "with_markup":
-            products = [main, markup]
-        elif shape == "markup_only":
-            products = [markup]
-        elif shape == "reimbursement":
-            products = [main]
+            if not markup:
+                problems.append("Pick the SAP product for the service charge")
+            pairs.append((markup, round2(Decimal(str(inv.service_charge or 0)) * factor)))
+        if pairs and inv.is_split and inv.split_amount is not None:
+            target = round2(inv.split_amount)
+            last = pairs[-1]
+            pairs[-1] = (last[0], round2(last[1] + (target - sum(a for _, a in pairs))))
+    else:
+        products = []
+        if cfg is not None or markup:
+            if shape == "with_markup":
+                products = [main, markup]
+            elif shape == "markup_only":
+                products = [markup]
+            elif shape == "reimbursement":
+                products = [main]
+            else:
+                products = [direct]
+        if not products or not all(products):
+            problems.append(f"Set the SAP products for {client.code} (Settings -> SAP), or pick them on the invoice")
         else:
-            products = [direct]
-        if not all(products):
-            problems.append(f"Set the SAP products for {client.code} (Settings -> SAP)")
-    # The sales unit comes from the product (U1110 drilling, U1120 well services, ...)
-    sales_unit = _unit_of(products[0]) if products and products[0] else ""
-    sales_unit = sales_unit or (cfg.sales_unit if cfg else "")
-    if cfg is not None and not sales_unit:
-        problems.append(f"Product {products[0] if products else ''} has no sales unit (Settings -> SAP -> Products)")
+            pairs = list(zip(products, invoice_line_amounts(inv, shape), strict=True))
+    # One sales unit per invoice: picked on the invoice, else from the first product, else the client's
+    first = pairs[0][0] if pairs else ""
+    sales_unit = (inv.sap_sales_unit or "").strip() or _unit_of(first) or (cfg.sales_unit if cfg else "")
+    if not sales_unit:
+        problems.append("No sales unit: pick one on the invoice (SAP posting box)")
+    _check_units(sales_unit, [p for p, _ in pairs], problems)
     description = (inv.description or ((inv.line_items or [{}])[0] or {}).get("description") or "").strip()
     order = None
     if not problems:
@@ -204,13 +277,10 @@ def _plan_invoice(inv: Invoice, client: Client, cfg, glob: SapSettings, posting_
             sales_unit=sales_unit,
             posting_date=posting_date or auto_posting_date(inv.invoice_date),
             currency=inv.split_currency if inv.is_split and inv.split_currency else inv.currency,
-            items=[
-                SoItem(p, 1, glob.ship_from, glob.item_type, amount=a)
-                for p, a in zip(products, invoice_line_amounts(inv, shape), strict=True)
-            ],
+            items=[SoItem(p, 1, glob.ship_from, glob.item_type, amount=a) for p, a in pairs],
         )
-    warnings = []  # project tasks are no longer sent (left to SAP)
-    return Planned(DOC_INVOICE, inv.id, inv.invoice_number, client.name, order, problems, warnings)
+    return Planned(DOC_INVOICE, inv.id, inv.invoice_number, client.name, order, problems, [],
+                   suggested_date=bulk_posting_date(inv), chosen_by_hand=by_hand)
 
 
 def _plan_location(
@@ -223,15 +293,17 @@ def _plan_location(
     currency = (inv.currency or "USD").upper()
     kind = "catering" if inv.kind == "CATERING" else "rig_rate"
     field = f"{kind}_product_{currency.lower()}"
-    product = _pick(getattr(cfg, field, "") if cfg else "", getattr(glob, field, ""))
+    product = (inv.sap_product or "").strip() or _pick(getattr(cfg, field, "") if cfg else "", getattr(glob, field, ""))
     if not product:
         problems.append(f"Set the SAP product for {inv.kind.replace('_', ' ').lower()} invoices in {currency}")
-    sales_unit = _unit_of(product) if product else ""
+    sales_unit = (inv.sap_sales_unit or "").strip() or (_unit_of(product) if product else "")
     if not sales_unit:  # product not in the catalog: fall back to the configured unit
         if kind == "catering":
             sales_unit = _pick(cfg.location_sales_unit if cfg else "", glob.location_sales_unit)
         else:
             sales_unit = _pick(cfg.rig_rate_sales_unit if cfg else "", glob.rig_rate_sales_unit)
+    if product:
+        _check_units(sales_unit, [product], problems)
     if inv.kind == "CATERING":
         description = f"PROVISION OF CATERING SERVICES FOR {inv.period}".upper()
     else:
@@ -247,13 +319,17 @@ def _plan_location(
             currency=currency,
             items=[SoItem(product, 1, glob.ship_from, glob.item_type, amount=round2(inv.split_amount))],
         )
-    warnings = []
-    return Planned(DOC_LOCATION, inv.id, inv.invoice_number, client.name, order, problems, warnings)
+    return Planned(DOC_LOCATION, inv.id, inv.invoice_number, client.name, order, problems, [],
+                   suggested_date=bulk_posting_date(inv),
+                   chosen_by_hand=bool(inv.sap_sales_unit or inv.sap_product))
 
 
 def plan(items, posting_date: date | None = None) -> list[Planned]:
-    """posting_date None = automatic per invoice (see auto_posting_date)."""
-    """items: [{"documentType": "INVOICE"|"LOCATION_INVOICE", "id": int}]"""
+    """
+    items: [{"documentType": "INVOICE"|"LOCATION_INVOICE", "id": int, "postingDate"?: date}]
+    Each item's own postingDate (bulk posting) wins; else posting_date; else automatic
+    per invoice (see auto_posting_date).
+    """
     glob = sap_settings()
     _load_units()
     inv_ids = [i["id"] for i in items if i["documentType"] == DOC_INVOICE]
@@ -271,13 +347,15 @@ def plan(items, posting_date: date | None = None) -> list[Planned]:
             if not inv:
                 out.append(Planned(DOC_INVOICE, it["id"], "?", "", None, ["Invoice not found"]))
                 continue
-            out.append(_plan_invoice(inv, clients[inv.client_id], configs.get(inv.client_id), glob, posting_date))
+            out.append(_plan_invoice(inv, clients[inv.client_id], configs.get(inv.client_id), glob,
+                                     it.get("postingDate") or posting_date))
         else:
             inv = locs.get(it["id"])
             if not inv:
                 out.append(Planned(DOC_LOCATION, it["id"], "?", "", None, ["Location invoice not found"]))
                 continue
-            out.append(_plan_location(inv, clients[inv.client_id], configs.get(inv.client_id), glob, posting_date))
+            out.append(_plan_location(inv, clients[inv.client_id], configs.get(inv.client_id), glob,
+                                      it.get("postingDate") or posting_date))
     return out
 
 

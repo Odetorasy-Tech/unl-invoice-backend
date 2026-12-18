@@ -95,6 +95,7 @@ def client_config(request, client_id):
 class DocRef(serializers.Serializer):
     documentType = serializers.ChoiceField(choices=["INVOICE", "LOCATION_INVOICE"])
     id = serializers.IntegerField()
+    postingDate = serializers.DateField(required=False, allow_null=True)  # bulk posting: this invoice's own date
 
 
 class BatchBody(serializers.Serializer):
@@ -361,3 +362,85 @@ def product_item(request, product_id):
         obj.delete()
         return Response(status=204)
     return Response(_product_json(_save_product(obj, parse(ProductBody, request.data))))
+
+
+# ---------------------------------------------------------------- SAP choices on one invoice
+
+
+class InvoiceSapBody(serializers.Serializer):
+    salesUnit = serializers.CharField(required=False, allow_blank=True, allow_null=True)
+    markupProduct = serializers.CharField(required=False, allow_blank=True, allow_null=True)
+    lineProducts = serializers.ListField(child=serializers.CharField(allow_blank=True, allow_null=True), required=False)
+
+
+class LocationSapBody(serializers.Serializer):
+    salesUnit = serializers.CharField(required=False, allow_blank=True, allow_null=True)
+    product = serializers.CharField(required=False, allow_blank=True, allow_null=True)
+
+
+def _clean(v):
+    return (v or "").strip() or None
+
+
+def _choices_json(doc_type, inv):
+    planned = service.plan([{"documentType": doc_type, "id": inv.id}])[0]
+    out = {"plan": planned.as_json(), "salesUnit": inv.sap_sales_unit or ""}
+    if doc_type == "INVOICE":
+        out["markupProduct"] = inv.sap_markup_product or ""
+        out["hasMarkup"] = service.invoice_shape(inv) == "with_markup"
+        out["lines"] = [
+            {"serialNo": li.get("serialNo") or n, "description": li.get("description") or "",
+             "amount": li.get("amount"), "sapProduct": li.get("sapProduct") or ""}
+            for n, li in enumerate([x or {} for x in (inv.line_items or [])], start=1)
+        ]
+    else:
+        out["product"] = inv.sap_product or ""
+    return out
+
+
+@api_view(["GET", "PUT"])
+def invoice_sap(request, invoice_id):
+    """The SAP sales unit (one per invoice) and the product of each line. Blank = automatic."""
+    from api.models import Invoice
+
+    inv = Invoice.objects.filter(id=invoice_id).first()
+    if not inv:
+        raise ApiError("Invoice not found. Refresh the page.", 404)
+    if request.method == "PUT":
+        if inv.posted:
+            raise ApiError("This invoice is already in SAP. Its SAP choices can't change.", 400)
+        b = parse(InvoiceSapBody, request.data)
+        if "salesUnit" in b:
+            inv.sap_sales_unit = _clean(b.get("salesUnit"))
+        if "markupProduct" in b:
+            inv.sap_markup_product = _clean(b.get("markupProduct"))
+        if "lineProducts" in b:
+            items = [dict(x or {}) for x in (inv.line_items or [])]
+            picks = b["lineProducts"]
+            if len(picks) != len(items):
+                raise ApiError("The invoice lines changed. Refresh the page and pick again.", 409)
+            for li, prod in zip(items, picks, strict=True):
+                if _clean(prod):
+                    li["sapProduct"] = _clean(prod)
+                else:
+                    li.pop("sapProduct", None)
+            inv.line_items = items
+        inv.save(update_fields=["sap_sales_unit", "sap_markup_product", "line_items"])
+    return Response(_choices_json("INVOICE", inv))
+
+
+@api_view(["GET", "PUT"])
+def location_invoice_sap(request, invoice_id):
+    from api.models import LocationInvoice
+
+    inv = LocationInvoice.objects.filter(id=invoice_id).first()
+    if not inv:
+        raise ApiError("Location invoice not found. Refresh the page.", 404)
+    if request.method == "PUT":
+        if inv.posted:
+            raise ApiError("This invoice is already in SAP. Its SAP choices can't change.", 400)
+        b = parse(LocationSapBody, request.data)
+        inv.sap_sales_unit = _clean(b.get("salesUnit"))
+        inv.sap_product = _clean(b.get("product"))
+        inv.save(update_fields=["sap_sales_unit", "sap_product"])
+    return Response(_choices_json("LOCATION_INVOICE", inv))

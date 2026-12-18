@@ -1,3 +1,5 @@
+from decimal import Decimal
+
 from django.db import transaction
 from django.utils import timezone
 from rest_framework import serializers
@@ -13,6 +15,7 @@ from api.models import (
     BankAccount,
     Location,
     LocationCateringPrice,
+    LocationExchangeRate,
     LocationPaymentSplit,
     LocationRate,
 )
@@ -292,3 +295,35 @@ def split_item(request, split_id):
     split.updated_at = timezone.now()
     split.save()
     return Response(row(split))
+
+
+class ExchangeRateBody(serializers.Serializer):
+    rate = serializers.DecimalField(max_digits=20, decimal_places=4, min_value=Decimal("0.0001"))
+    effectiveDate = serializers.DateField(required=False, allow_null=True)
+    note = serializers.CharField(required=False, allow_blank=True, default="")
+
+
+@api_view(["GET", "POST"])
+def exchange_rate(request, location_id):
+    """The location's exchange rate (naira per 1 US dollar) and every rate it has had."""
+    location = Location.objects.filter(id=location_id).first()
+    if not location:
+        raise ApiError("Location not found. Refresh the page.", 404)
+    if request.method == "POST":
+        b = parse(ExchangeRateBody, request.data)
+        when = b.get("effectiveDate") or timezone.localdate()
+        with transaction.atomic():
+            LocationExchangeRate.objects.create(
+                location_id=location.id, rate=b["rate"], effective_date=when, note=b.get("note", ""),
+                created_by_user_id=str(getattr(request.user, "id", "") or ""),
+            )
+            location.exchange_rate, location.exchange_rate_date = b["rate"], when
+            location.updated_at = timezone.now()
+            location.save(update_fields=["exchange_rate", "exchange_rate_date", "updated_at"])
+    history = LocationExchangeRate.objects.filter(location_id=location.id).order_by("-effective_date", "-id")[:100]
+    return Response({
+        "rate": float(location.exchange_rate) if location.exchange_rate is not None else None,
+        "date": location.exchange_rate_date.isoformat() if location.exchange_rate_date else None,
+        "history": [{"rate": float(h.rate), "date": h.effective_date.isoformat(), "note": h.note,
+                     "createdAt": h.created_at.isoformat()} for h in history],
+    })

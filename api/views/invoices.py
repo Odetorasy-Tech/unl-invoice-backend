@@ -322,6 +322,11 @@ def invoice_item(request, invoice_id):
         )
 
     line_items = _line_items(body)
+    # keep the SAP product picked on a line when the line is still the same line
+    old = [x or {} for x in (inv.line_items or [])]
+    for i, li in enumerate(line_items):
+        if i < len(old) and old[i].get("sapProduct") and (old[i].get("description") or "") == (li.get("description") or ""):
+            li["sapProduct"] = old[i]["sapProduct"]
     t = calc_invoice_totals(line_items, D(body.get("markupPercent", 10)), body["applyVatOnSubtotal"],
                             body.get("markupAmount"))
     markup = t["markupPercent"]

@@ -1,0 +1,69 @@
+"""
+WCC currency split.
+
+A WCC's value is entered in one currency (value_currency, from its lines'
+total in that currency). Optionally split_percent of it is paid in the other
+currency, at the location's exchange rate (naira per 1 US dollar):
+
+    USD value, 20% to NGN:  USD = value x 80%,  NGN = value x 20% x rate
+    NGN value, 20% to USD:  NGN = value x 80%,  USD = value x 20% / rate
+
+The rate used and both amounts are saved on the WCC, so a later change of the
+location's rate does not change it (unless the WCC is recalculated on purpose).
+Older WCCs without a value currency keep their typed USD and NGN totals.
+"""
+from datetime import date
+from decimal import ROUND_HALF_UP, Decimal
+
+from api.lib.errors import ApiError
+from api.models import Location
+
+ZERO = Decimal(0)
+CENT = Decimal("0.01")
+HUNDRED = Decimal(100)
+
+
+def _d(v) -> Decimal:
+    return Decimal(str(v)) if v not in (None, "") else ZERO
+
+
+def split_amounts(value, value_currency, split_percent, rate):
+    """{'USD': x, 'NGN': y} for a value in value_currency with split_percent to the other currency."""
+    value, pct = _d(value), _d(split_percent)
+    other = "NGN" if value_currency == "USD" else "USD"
+    own = (value * (HUNDRED - pct) / HUNDRED).quantize(CENT, ROUND_HALF_UP)
+    part = value * pct / HUNDRED
+    if pct and not rate:
+        raise ApiError("This WCC's location has no exchange rate. Set it in Settings > Locations first.", 400)
+    converted = (part * _d(rate) if other == "NGN" else part / _d(rate)) if pct else ZERO
+    return {value_currency: own, other: converted.quantize(CENT, ROUND_HALF_UP)}
+
+
+def allocation(w) -> dict:
+    """What must be covered on this WCC in each currency."""
+    if w.value_currency:
+        return {"USD": _d(w.alloc_usd), "NGN": _d(w.alloc_ngn)}
+    return {"USD": _d(w.total_usd), "NGN": _d(w.total_ngn)}
+
+
+def apply(w, refresh_rate=False):
+    """Works out and stores alloc_usd / alloc_ngn (and the rate used). Call before saving the WCC."""
+    if not w.value_currency:
+        return
+    if w.value_currency not in ("USD", "NGN"):
+        raise ApiError("The WCC value currency must be USD or NGN.", 400)
+    pct = _d(w.split_percent) if w.split_enabled else ZERO
+    if pct < 0 or pct > HUNDRED:
+        raise ApiError("The split must be between 0% and 100%.", 400)
+    if pct and (refresh_rate or not w.fx_rate):
+        loc = Location.objects.filter(id=w.location_id).first() if w.location_id else None
+        if not loc:
+            raise ApiError("Pick the WCC's location: its exchange rate is used for the split.", 400)
+        if not loc.exchange_rate:
+            raise ApiError(f"{loc.name} has no exchange rate. Set it in Settings > Locations first.", 400)
+        w.fx_rate, w.fx_rate_date = loc.exchange_rate, loc.exchange_rate_date or date.today()
+    if not pct:
+        w.split_enabled, w.split_percent = False, None
+    value = w.total_usd if w.value_currency == "USD" else w.total_ngn
+    amounts = split_amounts(value, w.value_currency, pct, w.fx_rate)
+    w.alloc_usd, w.alloc_ngn = amounts["USD"], amounts["NGN"]

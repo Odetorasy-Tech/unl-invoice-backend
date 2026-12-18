@@ -2,6 +2,7 @@
 from django.urls import path, re_path
 
 from api.views import (
+    reconcile,
     receipts,
     approvals,
     bulk_invoices,
@@ -114,6 +115,16 @@ urlpatterns = [
     path("service-entries/needs-linking", service_entries.needs_linking),
     path("service-entries/link-invoice", service_entries.link_invoice),
     path("service-entries/billing", service_entries.billing),
+    path("service-entries/<int:se_id>/link-wcc", reconcile.link),
+    path("service-entries/<int:se_id>/wcc-candidates", reconcile.wcc_candidates),
+    path("reconcile", reconcile.overview),
+    path("reconcile/se/<int:se_id>", reconcile.se_detail),
+    path("reconcile/wcc/<int:wcc_id>", reconcile.wcc_detail),
+    path("reconcile/cover", reconcile.cover),
+    path("reconcile/coverages/<int:coverage_id>/reverse", reconcile.reverse),
+    path("invoices/<int:invoice_id>/sap", sap.invoice_sap),
+    path("locations/<int:location_id>/exchange-rate", locations.exchange_rate),
+    path("location-invoices/<int:invoice_id>/sap", sap.location_invoice_sap),
     path("payments/settings/<int:client_id>", receipts.payment_settings),
     path("payments/open-items", receipts.open_items),
     path("payments/receipts", receipts.receipts),

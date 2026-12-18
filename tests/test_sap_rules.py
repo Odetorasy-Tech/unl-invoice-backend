@@ -51,3 +51,19 @@ def test_line_amounts():
                 sub_total_a=Decimal("1000.03"), service_charge=Decimal("100"), sub_total_b=Decimal("1100.03"))
     lines = amounts(split, "with_markup")
     assert lines[0] == Decimal("400.01") and sum(lines) == Decimal("440.01")
+
+
+def test_bulk_posting_date():
+    from datetime import datetime, timezone
+
+    ns = _load()
+    bulk = ns["bulk_posting_date"]
+    inv = types.SimpleNamespace
+    # November invoice made in December -> 30 November
+    made_dec = datetime(2026, 12, 3, 10, tzinfo=timezone.utc)
+    assert bulk(inv(period="NOVEMBER 2026", created_at=made_dec, invoice_date="2026-12-03")) == date(2026, 11, 30)
+    # made in its own period month -> the day it was made
+    made_nov = datetime(2026, 11, 20, 10, tzinfo=timezone.utc)
+    assert bulk(inv(period="Nov 2026", created_at=made_nov, invoice_date="2026-11-20")) == date(2026, 11, 20)
+    # February month-end
+    assert bulk(inv(period="FEBRUARY 2026", created_at=made_dec, invoice_date="2026-03-01")) == date(2026, 2, 28)
