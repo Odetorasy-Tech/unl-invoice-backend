@@ -33,6 +33,8 @@ from api.models import (
     Client,
     Invoice,
     LocationInvoice,
+    LocationInvoiceCateringLine,
+    LocationInvoiceRateLine,
     SapClientConfig,
     SapProduct,
     SapSettings,
@@ -208,6 +210,18 @@ def invoice_line_amounts(inv: Invoice, shape: str) -> list:
     return amounts
 
 
+def invoice_defaults(inv: Invoice, cfg) -> dict:
+    """What the invoice posts with when nothing is picked on it: the product of each line,
+    the service charge (mark-up) product and the sales unit."""
+    shape = invoice_shape(inv)
+    main = (cfg.main_product if cfg else "") or ""
+    markup = (cfg.markup_product if cfg else "") or ""
+    direct = ((cfg.no_markup_product or cfg.main_product) if cfg else "") or ""
+    line = {"with_markup": main, "reimbursement": main, "markup_only": markup}.get(shape, direct)
+    unit = _unit_of(line) or (cfg.sales_unit if cfg else "") or ""
+    return {"lineProduct": line, "markupProduct": markup, "salesUnit": unit}
+
+
 def _plan_invoice(inv: Invoice, client: Client, cfg, glob: SapSettings, posting_date: date | None) -> Planned:
     """
     Normal invoices (BORR, HELIX, Renaissance ...). Products per client:
@@ -228,7 +242,7 @@ def _plan_invoice(inv: Invoice, client: Client, cfg, glob: SapSettings, posting_
     pairs = []  # (product, amount)
     if any(li.get("sapProduct") for li in lines):
         # products picked per line: one sales order item per product, lines of the same product added up
-        default = (main if shape == "with_markup" else direct) or ""
+        default = invoice_defaults(inv, cfg)["lineProduct"]
         grouped = {}
         for n, li in enumerate(lines, start=1):
             prod = (li.get("sapProduct") or default or "").strip()
@@ -291,19 +305,27 @@ def _plan_location(
     if cfg is None or not cfg.account_id:
         problems.append(f"No SAP account ID for client {client.code}")
     currency = (inv.currency or "USD").upper()
-    kind = "catering" if inv.kind == "CATERING" else "rig_rate"
-    field = f"{kind}_product_{currency.lower()}"
-    product = (inv.sap_product or "").strip() or _pick(getattr(cfg, field, "") if cfg else "", getattr(glob, field, ""))
-    if not product:
+    product = (inv.sap_product or "").strip() or location_default_product(inv, cfg, glob)
+    lines = location_lines(inv)
+    if any(li.sap_product for li in lines):
+        # products picked per line: one sales order item per product
+        grouped = {}
+        for n, li in enumerate(lines, start=1):
+            prod = (li.sap_product or product or "").strip()
+            if not prod:
+                problems.append(f"Line {n} has no SAP product (pick one on the invoice)")
+                continue
+            grouped[prod] = grouped.get(prod, Decimal(0)) + Decimal(str(li.amount or 0))
+        pairs = list(grouped.items())
+    else:
+        pairs = [(product, Decimal(1))] if product else []
+    if not pairs:
         problems.append(f"Set the SAP product for {inv.kind.replace('_', ' ').lower()} invoices in {currency}")
-    sales_unit = (inv.sap_sales_unit or "").strip() or (_unit_of(product) if product else "")
-    if not sales_unit:  # product not in the catalog: fall back to the configured unit
-        if kind == "catering":
-            sales_unit = _pick(cfg.location_sales_unit if cfg else "", glob.location_sales_unit)
-        else:
-            sales_unit = _pick(cfg.rig_rate_sales_unit if cfg else "", glob.rig_rate_sales_unit)
-    if product:
-        _check_units(sales_unit, [product], problems)
+    else:
+        product = pairs[0][0]
+    sales_unit = (inv.sap_sales_unit or "").strip() or location_default_unit(inv, product, cfg, glob)
+    if pairs:
+        _check_units(sales_unit, [p for p, _ in pairs], problems)
     if inv.kind == "CATERING":
         description = f"PROVISION OF CATERING SERVICES FOR {inv.period}".upper()
     else:
@@ -317,11 +339,46 @@ def _plan_location(
             sales_unit=sales_unit,
             posting_date=posting_date or auto_posting_date(inv.invoice_date),
             currency=currency,
-            items=[SoItem(product, 1, glob.ship_from, glob.item_type, amount=round2(inv.split_amount))],
+            items=[SoItem(p, 1, glob.ship_from, glob.item_type, amount=a) for p, a in _share(pairs, inv.split_amount)],
         )
     return Planned(DOC_LOCATION, inv.id, inv.invoice_number, client.name, order, problems, [],
                    suggested_date=bulk_posting_date(inv),
-                   chosen_by_hand=bool(inv.sap_sales_unit or inv.sap_product))
+                   chosen_by_hand=bool(inv.sap_sales_unit or inv.sap_product or any(li.sap_product for li in lines)))
+
+
+def location_default_product(inv: LocationInvoice, cfg, glob) -> str:
+    """The product a location invoice posts with when nothing is picked on it."""
+    kind = "catering" if inv.kind == "CATERING" else "rig_rate"
+    field = f"{kind}_product_{(inv.currency or 'USD').lower()}"
+    return _pick(getattr(cfg, field, "") if cfg else "", getattr(glob, field, "")) or ""
+
+
+def location_default_unit(inv: LocationInvoice, product: str, cfg, glob) -> str:
+    """The product's sales unit; if the product is not in the catalog, the configured unit."""
+    unit = _unit_of(product) if product else ""
+    if unit:
+        return unit
+    if inv.kind == "CATERING":
+        return _pick(cfg.location_sales_unit if cfg else "", glob.location_sales_unit)
+    return _pick(cfg.rig_rate_sales_unit if cfg else "", glob.rig_rate_sales_unit)
+
+
+def location_lines(inv: LocationInvoice) -> list:
+    """Rate lines then catering lines, in their order on the invoice."""
+    return (list(LocationInvoiceRateLine.objects.filter(location_invoice_id=inv.id).order_by("id"))
+            + list(LocationInvoiceCateringLine.objects.filter(location_invoice_id=inv.id).order_by("id")))
+
+
+def _share(pairs, total) -> list:
+    """Splits `total` (this invoice's part) over the products in proportion to their line amounts;
+    the last one takes the rounding, so the items add up to `total` exactly."""
+    total = round2(total)
+    weight = sum((w for _, w in pairs), Decimal(0))
+    if len(pairs) == 1 or not weight:  # one product, or lines without amounts: all on the first
+        return [(pairs[0][0], total)] + [(p, Decimal(0)) for p, _ in pairs[1:]]
+    out = [(p, round2(total * w / weight)) for p, w in pairs]
+    out[-1] = (out[-1][0], round2(out[-1][1] + total - sum(a for _, a in out)))
+    return out
 
 
 def plan(items, posting_date: date | None = None) -> list[Planned]:

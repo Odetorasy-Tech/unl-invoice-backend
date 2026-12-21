@@ -259,51 +259,13 @@ def _labelled(doc: Doc, label, value, x, y):
 # ---------------------------------------------------------------- general invoice
 
 
-def invoice_pdf(invoice, client, users=(), signature_bytes=None) -> bytes:
-    layout = DEFAULT_LAYOUT
+def invoice_table(invoice):
+    """Body rows of an invoice's line table (shared by the PDF and the Word copy)."""
     cur = invoice.get("currency") or "NGN"
-    flags = client_flags(client)
     markup = invoice.get("markupPercent")
     markup = 10 if markup is None else markup
     has_markup = Decimal(str(markup)) > 0
     line_items = invoice.get("lineItems") or []
-    snapshot = invoice.get("bankAccountSnapshot") or {}
-    proforma = bool(invoice.get("isProforma"))
-
-    doc = Doc("portrait", "a4")
-    y = max(15 + 30, 45)
-    doc.set_font("times", "bold")
-    doc.set_font_size(14)
-    doc.text("PRO FORMA INVOICE" if proforma else "INVOICE", PAGE_WIDTH / 2, y, "center")
-    y += 10
-
-    top = y
-    y = _bill_to(doc, client, y, invoice.get("contractNo"), invoice.get("rigWellName"), flags)
-    right_x, ry = _meta_top(doc, invoice, top)
-
-    if invoice.get("invoiceType") in ("PO", "NON_PO"):
-        if invoice.get("seNumber"):
-            _labelled(doc, "Service Entry", invoice.get("seNumber"), right_x, ry)
-            ry += 5
-        is_po = invoice.get("invoiceType") == "PO"
-        value = invoice.get("poNumber") if is_po else invoice.get("nonPoRefNo")
-        _labelled(doc, _ref_label(flags, is_po), "NON PO" if value is None else value, right_x, ry)
-    ry += 5
-
-    if invoice.get("seNumber") or invoice.get("rigWellName"):
-        if flags["isEsso"] and invoice.get("invoiceType") == "PO":
-            _labelled(doc, "SE:", invoice.get("seNumber"), right_x, ry)
-        elif not flags["isEsso"] and not flags["isRenOrSnepco"] and not flags["isHPtp"]:
-            _labelled(doc, "Vessel:" if flags["isHelix"] else "Rig/Well Name:", invoice.get("rigWellName"), right_x, ry)
-
-    y = max(y + (15 if flags["isEsso"] or flags["isRenOrSnepco"] or flags["isHPtp"] else 10), ry + 8)
-
-    if not flags["isSnepco"]:
-        doc.set_font("helvetica", "bold")
-        doc.set_font_size(10)
-        doc.text(f"PERIOD: {invoice.get('period') or ''}", PAGE_WIDTH - MARGIN_X, y, "right")
-        y += 6
-
     bold_r = {"fontStyle": "bold", "halign": "right"}
     body = []
     for idx, item in enumerate(line_items):
@@ -351,6 +313,52 @@ def invoice_pdf(invoice, client, users=(), signature_bytes=None) -> bytes:
         ]
     )
 
+    return body
+
+
+def invoice_pdf(invoice, client, users=(), signature_bytes=None) -> bytes:
+    layout = DEFAULT_LAYOUT
+    cur = invoice.get("currency") or "NGN"
+    flags = client_flags(client)
+    snapshot = invoice.get("bankAccountSnapshot") or {}
+    proforma = bool(invoice.get("isProforma"))
+
+    doc = Doc("portrait", "a4")
+    y = max(15 + 30, 45)
+    doc.set_font("times", "bold")
+    doc.set_font_size(14)
+    doc.text("PRO FORMA INVOICE" if proforma else "INVOICE", PAGE_WIDTH / 2, y, "center")
+    y += 10
+
+    top = y
+    y = _bill_to(doc, client, y, invoice.get("contractNo"), invoice.get("rigWellName"), flags)
+    right_x, ry = _meta_top(doc, invoice, top)
+
+    if invoice.get("invoiceType") in ("PO", "NON_PO"):
+        if invoice.get("seNumber"):
+            _labelled(doc, "Service Entry", invoice.get("seNumber"), right_x, ry)
+            ry += 5
+        is_po = invoice.get("invoiceType") == "PO"
+        value = invoice.get("poNumber") if is_po else invoice.get("nonPoRefNo")
+        _labelled(doc, _ref_label(flags, is_po), "NON PO" if value is None else value, right_x, ry)
+    ry += 5
+
+    if invoice.get("seNumber") or invoice.get("rigWellName"):
+        if flags["isEsso"] and invoice.get("invoiceType") == "PO":
+            _labelled(doc, "SE:", invoice.get("seNumber"), right_x, ry)
+        elif not flags["isEsso"] and not flags["isRenOrSnepco"] and not flags["isHPtp"]:
+            _labelled(doc, "Vessel:" if flags["isHelix"] else "Rig/Well Name:", invoice.get("rigWellName"), right_x, ry)
+
+    y = max(y + (15 if flags["isEsso"] or flags["isRenOrSnepco"] or flags["isHPtp"] else 10), ry + 8)
+
+    if not flags["isSnepco"]:
+        doc.set_font("helvetica", "bold")
+        doc.set_font_size(10)
+        doc.text(f"PERIOD: {invoice.get('period') or ''}", PAGE_WIDTH - MARGIN_X, y, "right")
+        y += 6
+
+    body = invoice_table(invoice)
+
     y = auto_table(
         doc,
         start_y=y,
@@ -376,7 +384,8 @@ def invoice_pdf(invoice, client, users=(), signature_bytes=None) -> bytes:
     else:
         y = _bank_block(doc, snapshot, y, layout)
 
-    y = ensure_space(doc, y, 48, layout)
+    # signature block: gap, "For: ...", signature, name, position = about 30 mm
+    y = ensure_space(doc, y, 30, layout)
     y += 8
     doc.set_font("helvetica", "bold")
     doc.set_font_size(10)
@@ -397,47 +406,11 @@ CATERING_LABELS = {
 }
 
 
-def location_invoice_pdf(invoice, client, users=(), signature_bytes=None) -> bytes:
-    layout = DEFAULT_LAYOUT
+def location_table(invoice):
+    """Body rows of a location invoice's table (shared by the PDF and the Word copy)."""
     snapshot = invoice.get("bankAccountSnapshot") or {}
     is_ngn = snapshot.get("currency") == "NGN"
     curr = "NGN" if is_ngn else "USD"
-    flags = client_flags(client)
-    po_number = invoice.get("poNumber")
-    se_number = invoice.get("seNumber")
-    is_po = bool(po_number)
-
-    doc = Doc("portrait", "a4")
-    y = max(15 + 30, 45)
-    doc.set_font("times", "bold")
-    doc.set_font_size(14)
-    doc.text("INVOICE", PAGE_WIDTH / 2, y, "center")
-    y += 10
-
-    top = y
-    y = _bill_to(doc, client, y, invoice.get("contractNo"), invoice.get("locationName"), flags)
-    right_x, ry = _meta_top(doc, invoice, top)
-
-    if se_number:
-        _labelled(doc, "Service Entry", se_number, right_x, ry)
-        ry += 5
-    _labelled(doc, _ref_label(flags, is_po), po_number if is_po else (invoice.get("nonPoRefNo") or "NON PO"), right_x, ry)
-    ry += 5
-
-    if se_number or invoice.get("locationName"):
-        if flags["isEsso"] and is_po:
-            _labelled(doc, "SE:", se_number, right_x, ry)
-        elif not flags["isEsso"] and not flags["isRenOrSnepco"] and not flags["isHPtp"]:
-            _labelled(doc, "Vessel:" if flags["isHelix"] else "Location Name:", invoice.get("locationName"), right_x, ry)
-
-    y = max(y + (15 if flags["isEsso"] or flags["isRenOrSnepco"] or flags["isHPtp"] else 10), ry + 8)
-
-    if not flags["isSnepco"]:
-        doc.set_font("helvetica", "bold")
-        doc.set_font_size(10)
-        doc.text(f"PERIOD: {invoice.get('period') or ''}", PAGE_WIDTH - MARGIN_X, y, "right")
-        y += 6
-
     right = {"halign": "right"}
     body = []
     if invoice.get("kind") == "RIG_RATE":
@@ -491,6 +464,52 @@ def location_invoice_pdf(invoice, client, users=(), signature_bytes=None) -> byt
             C(fmt4(invoice.get("total")), **bold_r),
         ]
     )
+
+    return body
+
+
+def location_invoice_pdf(invoice, client, users=(), signature_bytes=None) -> bytes:
+    layout = DEFAULT_LAYOUT
+    snapshot = invoice.get("bankAccountSnapshot") or {}
+    is_ngn = snapshot.get("currency") == "NGN"
+    curr = "NGN" if is_ngn else "USD"
+    flags = client_flags(client)
+    po_number = invoice.get("poNumber")
+    se_number = invoice.get("seNumber")
+    is_po = bool(po_number)
+
+    doc = Doc("portrait", "a4")
+    y = max(15 + 30, 45)
+    doc.set_font("times", "bold")
+    doc.set_font_size(14)
+    doc.text("INVOICE", PAGE_WIDTH / 2, y, "center")
+    y += 10
+
+    top = y
+    y = _bill_to(doc, client, y, invoice.get("contractNo"), invoice.get("locationName"), flags)
+    right_x, ry = _meta_top(doc, invoice, top)
+
+    if se_number:
+        _labelled(doc, "Service Entry", se_number, right_x, ry)
+        ry += 5
+    _labelled(doc, _ref_label(flags, is_po), po_number if is_po else (invoice.get("nonPoRefNo") or "NON PO"), right_x, ry)
+    ry += 5
+
+    if se_number or invoice.get("locationName"):
+        if flags["isEsso"] and is_po:
+            _labelled(doc, "SE:", se_number, right_x, ry)
+        elif not flags["isEsso"] and not flags["isRenOrSnepco"] and not flags["isHPtp"]:
+            _labelled(doc, "Vessel:" if flags["isHelix"] else "Location Name:", invoice.get("locationName"), right_x, ry)
+
+    y = max(y + (15 if flags["isEsso"] or flags["isRenOrSnepco"] or flags["isHPtp"] else 10), ry + 8)
+
+    if not flags["isSnepco"]:
+        doc.set_font("helvetica", "bold")
+        doc.set_font_size(10)
+        doc.text(f"PERIOD: {invoice.get('period') or ''}", PAGE_WIDTH - MARGIN_X, y, "right")
+        y += 6
+
+    body = location_table(invoice)
 
     y = auto_table(
         doc,

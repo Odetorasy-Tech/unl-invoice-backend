@@ -427,6 +427,7 @@ class LocationInvoiceRateLine(Unmanaged):
     company_share_percent = models.DecimalField(max_digits=5, decimal_places=2, null=True, blank=True)
     billable_days = models.DecimalField(max_digits=10, decimal_places=3)
     amount = models.DecimalField(max_digits=20, decimal_places=4)
+    sap_product = models.TextField(null=True, blank=True)  # migration 0028; empty = invoice default
 
     class Meta(Unmanaged.Meta):
         db_table = "location_invoice_rate_lines"
@@ -442,6 +443,7 @@ class LocationInvoiceCateringLine(Unmanaged):
     unit_price = models.DecimalField(max_digits=20, decimal_places=4)
     quantity = models.IntegerField()
     amount = models.DecimalField(max_digits=20, decimal_places=4)
+    sap_product = models.TextField(null=True, blank=True)  # migration 0028; empty = invoice default
 
     class Meta(Unmanaged.Meta):
         db_table = "location_invoice_catering_lines"

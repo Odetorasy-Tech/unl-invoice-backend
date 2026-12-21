@@ -8,15 +8,36 @@ recorded per page and rendered at the end, so letterhead/footer can be
 stamped on every page afterwards (jsPDF's setPage loop).
 """
 import io
+import logging
+from pathlib import Path
 
 from reportlab.lib.utils import ImageReader
+from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.pdfmetrics import stringWidth
+from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.pdfgen import canvas as rl_canvas
+
+log = logging.getLogger(__name__)
 
 MM = 72 / 25.4  # points per mm
 LINE_HEIGHT_FACTOR = 1.15  # jsPDF default
 
 PAGE_SIZES = {"a4": (210.0, 297.0), "letter": (215.9, 279.4)}
+
+# Fonts are EMBEDDED, so the PDF can be edited in Acrobat and other editors on any computer.
+# Liberation Sans / Serif have exactly the same letter widths as Arial / Times New Roman
+# (Helvetica / Times), so the layout does not move. Licence: SIL OFL, see fonts/LICENSE-liberation.txt.
+FONT_DIR = Path(__file__).resolve().parent / "fonts"
+EMBEDDED = {
+    ("helvetica", "normal"): "LiberationSans-Regular",
+    ("helvetica", "bold"): "LiberationSans-Bold",
+    ("helvetica", "italic"): "LiberationSans-Italic",
+    ("helvetica", "bolditalic"): "LiberationSans-BoldItalic",
+    ("times", "normal"): "LiberationSerif-Regular",
+    ("times", "bold"): "LiberationSerif-Bold",
+    ("times", "italic"): "LiberationSerif-Italic",
+    ("times", "bolditalic"): "LiberationSerif-BoldItalic",
+}
 
 FONTS = {
     ("helvetica", "normal"): "Helvetica",
@@ -28,6 +49,21 @@ FONTS = {
     ("times", "italic"): "Times-Italic",
     ("times", "bolditalic"): "Times-BoldItalic",
 }
+
+
+def _register_fonts():
+    """Swaps the built-in (not embedded) fonts for embedded ones. Falls back to the built-in ones if a file is missing."""
+    try:
+        for key, name in EMBEDDED.items():
+            if name not in pdfmetrics.getRegisteredFontNames():
+                pdfmetrics.registerFont(TTFont(name, str(FONT_DIR / f"{name}.ttf")))
+            FONTS[key] = name
+    except Exception as exc:  # noqa: BLE001 - a PDF with built-in fonts beats no PDF
+        log.warning("embedded fonts not loaded: %s", exc)
+
+
+_register_fonts()
+DEFAULT_FONT = FONTS[("helvetica", "normal")]
 
 
 def _rgb(c):
@@ -74,7 +110,7 @@ class Doc:
 
     @property
     def font_name(self):
-        return FONTS.get((self.family, self.style), "Helvetica")
+        return FONTS.get((self.family, self.style), DEFAULT_FONT)
 
     def text_width(self, s, font=None, size=None):
         return stringWidth(str(s), font or self.font_name, size or self.size) / MM
@@ -299,7 +335,7 @@ def auto_table(
         info = []
         for ri, ci, cell in placed:
             st = cell_style(cell, ci, is_head)
-            font = FONTS.get((st["font"], st["fontStyle"]), "Helvetica")
+            font = FONTS.get((st["font"], st["fontStyle"]), DEFAULT_FONT)
             w = sum(widths[ci : ci + cell.col_span]) - 2 * st["cellPadding"]
             lines = _wrap(cell.content, font, st["fontSize"], max(w, 1))
             lh = st["fontSize"] * LINE_HEIGHT_FACTOR / MM

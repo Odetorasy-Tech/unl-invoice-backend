@@ -281,7 +281,20 @@ def detail(inv):
     return data
 
 
-def _write_lines(invoice_id, split):
+def _old_line_products(invoice_id):
+    """{(kind, index, name): sap product} of the lines before an edit, so a picked product survives it."""
+    keep = {}
+    for n, line in enumerate(LocationInvoiceRateLine.objects.filter(location_invoice_id=invoice_id).order_by("id")):
+        if line.sap_product:
+            keep[("R", n, line.rate_name)] = line.sap_product
+    for n, line in enumerate(LocationInvoiceCateringLine.objects.filter(location_invoice_id=invoice_id).order_by("id")):
+        if line.sap_product:
+            keep[("C", n, line.category)] = line.sap_product
+    return keep
+
+
+def _write_lines(invoice_id, split, keep=None):
+    keep = keep or {}
     LocationInvoiceRateLine.objects.bulk_create(
         [
             LocationInvoiceRateLine(
@@ -294,8 +307,9 @@ def _write_lines(invoice_id, split):
                 company_share_percent=l["companySharePercent"],
                 billable_days=l["billableDays"],
                 amount=l["amount"],
+                sap_product=keep.get(("R", n, l["rateName"])),
             )
-            for l in split["rateLines"]
+            for n, l in enumerate(split["rateLines"])
         ]
     )
     LocationInvoiceCateringLine.objects.bulk_create(
@@ -307,8 +321,9 @@ def _write_lines(invoice_id, split):
                 unit_price=l["unitPrice"],
                 quantity=l["quantity"],
                 amount=l["amount"],
+                sap_product=keep.get(("C", n, l["category"])),
             )
-            for l in split["cateringLines"]
+            for n, l in enumerate(split["cateringLines"])
         ]
     )
 
@@ -439,9 +454,10 @@ def location_invoice_item(request, invoice_id):
             inv.invoice_number = body["invoiceNumber"]
         inv.updated_at = timezone.now()
         inv.save()
+        keep = _old_line_products(inv.id)
         LocationInvoiceRateLine.objects.filter(location_invoice_id=inv.id).delete()
         LocationInvoiceCateringLine.objects.filter(location_invoice_id=inv.id).delete()
-        _write_lines(inv.id, match)
+        _write_lines(inv.id, match, keep)
     return Response(detail(inv))
 
 

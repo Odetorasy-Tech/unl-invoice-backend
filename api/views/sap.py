@@ -376,6 +376,7 @@ class InvoiceSapBody(serializers.Serializer):
 class LocationSapBody(serializers.Serializer):
     salesUnit = serializers.CharField(required=False, allow_blank=True, allow_null=True)
     product = serializers.CharField(required=False, allow_blank=True, allow_null=True)
+    lineProducts = serializers.ListField(child=serializers.CharField(allow_blank=True, allow_null=True), required=False)
 
 
 def _clean(v):
@@ -383,18 +384,35 @@ def _clean(v):
 
 
 def _choices_json(doc_type, inv):
+    """The choices saved on the invoice (blank = default) and the defaults, so the page can show
+    every box filled in with what will actually be used."""
+    from api.models import SapClientConfig
+
     planned = service.plan([{"documentType": doc_type, "id": inv.id}])[0]
+    cfg = SapClientConfig.objects.filter(client_id=inv.client_id).first()
     out = {"plan": planned.as_json(), "salesUnit": inv.sap_sales_unit or ""}
     if doc_type == "INVOICE":
+        d = service.invoice_defaults(inv, cfg)
         out["markupProduct"] = inv.sap_markup_product or ""
         out["hasMarkup"] = service.invoice_shape(inv) == "with_markup"
+        out["defaults"] = {"salesUnit": d["salesUnit"], "markupProduct": d["markupProduct"]}
         out["lines"] = [
             {"serialNo": li.get("serialNo") or n, "description": li.get("description") or "",
-             "amount": li.get("amount"), "sapProduct": li.get("sapProduct") or ""}
+             "amount": li.get("amount"), "sapProduct": li.get("sapProduct") or "", "defaultProduct": d["lineProduct"]}
             for n, li in enumerate([x or {} for x in (inv.line_items or [])], start=1)
         ]
     else:
+        glob = service.sap_settings()
+        default_product = service.location_default_product(inv, cfg, glob)
+        line_default = inv.sap_product or default_product
         out["product"] = inv.sap_product or ""
+        out["defaults"] = {"salesUnit": service.location_default_unit(inv, line_default, cfg, glob),
+                           "product": default_product}
+        out["lines"] = [
+            {"serialNo": n, "description": getattr(li, "rate_name", None) or getattr(li, "category", "") or "",
+             "amount": float(li.amount or 0), "sapProduct": li.sap_product or "", "defaultProduct": line_default}
+            for n, li in enumerate(service.location_lines(inv), start=1)
+        ]
     return out
 
 
@@ -440,7 +458,19 @@ def location_invoice_sap(request, invoice_id):
         if inv.posted:
             raise ApiError("This invoice is already in SAP. Its SAP choices can't change.", 400)
         b = parse(LocationSapBody, request.data)
-        inv.sap_sales_unit = _clean(b.get("salesUnit"))
-        inv.sap_product = _clean(b.get("product"))
-        inv.save(update_fields=["sap_sales_unit", "sap_product"])
+        from django.db import transaction
+
+        with transaction.atomic():
+            if "salesUnit" in b:
+                inv.sap_sales_unit = _clean(b.get("salesUnit"))
+            if "product" in b:
+                inv.sap_product = _clean(b.get("product"))
+            inv.save(update_fields=["sap_sales_unit", "sap_product"])
+            if "lineProducts" in b:
+                lines = service.location_lines(inv)
+                if len(b["lineProducts"]) != len(lines):
+                    raise ApiError("The invoice lines changed. Refresh the page and pick again.", 409)
+                for li, prod in zip(lines, b["lineProducts"], strict=True):
+                    li.sap_product = _clean(prod)
+                    li.save(update_fields=["sap_product"])
     return Response(_choices_json("LOCATION_INVOICE", inv))

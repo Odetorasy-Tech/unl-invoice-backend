@@ -47,7 +47,7 @@ def _book():
     p.append(PAID)
     p.append([1, "Sep-26", "Catering", "SPDC", 0, 100, 0, 107.5, 7.5, 0, 0.5, 0, 0.1, 0, 0, 106.9,
               "01/10/2026", "31/10/2026", "UNLREINV260901", "PAID", "PA-77812", datetime(2026, 11, 20), "via Zenith"])
-    b = wb.create_sheet("Helix")
+    b = wb.create_sheet("Helix outstanding")
     b.append(BH_OUT)
     b.append([1, "HELIX", "Reimbursement", "UNLHEINV261104", "2026-11-04", 500, 50, 3.75, 553.75, "05/11/2026",
               "05/12/2026", 10, 2.5, 0.5, 550.75, "10/12/2026", "Zenith", "", 5])
@@ -126,3 +126,18 @@ def test_paid_on_upload_and_outstanding_rows():
     assert not ns["_outstanding_row"]("PAID", {})
     assert ns["_outstanding_row"]("BH_OUT", {"paymentDate": None})
     assert not ns["_outstanding_row"]("BH_OUT", {"paymentDate": "2026-12-10"})
+
+
+def test_borr_sheet_roles_come_from_the_name():
+    """BORR layout: same columns on every tab; the tab name says what it is (typos included).
+    A tab whose name says nothing is "all invoices", which never marks anything paid or unpaid."""
+    ns = _load()
+    usd = [h.replace("(NGN)", "(USD)") for h in BH_OUT]
+    k = ns["_kind"]
+    heads = [ns["_norm"](h) for h in usd]
+    assert k(heads, "USD") == "BH_ALL"
+    assert k(heads, "OUSTANADING INVOICES - USD") == "BH_OUT"
+    assert k(heads, "PAYMENT ANALYSIS_USD") == "BH_PAID"
+    assert k(heads + ["aging days"], "OUSTANADING INVOICES - USD") == "BH_OUT"
+    assert not ns["_outstanding_row"]("BH_ALL", {})
+    assert not ns["_outstanding_row"]("BH_OUT", {"remark": "PAID"})

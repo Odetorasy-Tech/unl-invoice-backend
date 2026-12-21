@@ -70,7 +70,7 @@ SHEETS = [
         ("Submission Date", "submittedDate", D), ("Expected Payment Date", "expectedDate", D),
         ("Invoice No", "invoiceNumber", T), ("Status", "status", T),
         # merged header over 3 columns, like the tracker
-        ("Remarks-Payment Advice", "paymentAdvice", T), ("", "paymentDate", D), ("", "paymentNotes", T),
+        ("Remarks-Payment Advice", "paymentDate", D), ("", "paymentAdvice", T), ("", "paymentNotes", T),
     ]),
 ]
 
@@ -138,7 +138,10 @@ def _doc_row(doc, customer, kind, pays):
     sfx = "Usd" if cur == "USD" else "Ngn"
     r = {"month": month, "serviceType": _description(t, obj), "customer": customer, "rig": rig,
          "invoiceNumber": _number(obj), "submittedDate": obj.sent_date, "expectedDate": getattr(obj, "due_date", None),
-         "_source": "App"}
+         "_source": "App",
+         # BORR/Helix layout
+         "invoiceDate": getattr(obj, "invoice_date", None) or getattr(obj, "date", None),
+         "currency": cur, "invoiceAmount": amount - vat, "vat": vat or None, "gross": amount}
     r[f"value{sfx}"] = amount - vat
     if kind == "OUT_INV":
         r[f"invoiced{sfx}"] = amount
@@ -154,7 +157,9 @@ def _doc_row(doc, customer, kind, pays):
         r["status"] = "Paid" if full else "Part paid"
         r["paymentAdvice"] = getattr(obj, "payment_advice_number", None) or ""
         r["paymentDate"] = p.get("last") or getattr(obj, "paid_date", None)
-        r["paymentNotes"] = "; ".join(p.get("refs") or [])[:300]
+        refs = "; ".join(p.get("refs") or [])[:300]
+        r["paymentNotes"] = f"Ref: {refs}" if refs else ""
+        r["wht"], r["ncd"], r["net"] = r[f"wht{sfx}"], r[f"ncd{sfx}"], r[f"net{sfx}"]
     return r
 
 
@@ -219,6 +224,8 @@ def build(client_ids) -> dict:
     for r in paid_rows:
         if r["_kind"] != "PAID":
             _bh_to_paid(r, doc_by_number)
+        elif r.get("paymentRef") and not r.get("paymentNotes"):
+            r["paymentNotes"] = r["paymentRef"]
     in_paid = {n for r in paid_rows for n in r["_numbers"]}
     for n in sorted(has_payment - in_paid):
         paid_rows.append(_doc_row(doc_by_number[n], customer(doc_by_number[n][1]), "PAID", pays))
@@ -240,7 +247,10 @@ def build(client_ids) -> dict:
             out_rows.append(_doc_row(d, customer(d[1]), "OUT_INV", pays))
 
     # sent invoices: tracker rows + sent documents not on it (matched by number, or month and value)
-    sent_rows = rows_of("SENT_INV")
+    sent_rows = rows_of("SENT_INV", "BH_ALL")
+    for r in sent_rows:
+        if r["_kind"] == "BH_ALL":
+            _bh_to_sent(r, doc_by_number)
     sent_numbers = {n for r in sent_rows for n in r["_numbers"]}
     for n, d in sorted(doc_by_number.items(), key=lambda x: (x[1][1].sent_date or "", x[0])):
         if not d[1].sent_date or n in sent_numbers:
@@ -284,15 +294,23 @@ def build(client_ids) -> dict:
     for rows in (sent_rows, out_rows, paid_rows):
         for r in rows:
             r["_currencies"] = _row_currencies(r, doc_by_number)
-    return {"SENT_WCC": sent_wcc, "OUT_WCC": out_wcc, "SENT_INV": sent_rows, "OUT_INV": out_rows, "PAID": paid_rows,
+    # the "all invoices" list says PAID / UNPAID from the app (or the payment analysis), not from the old tracker
+    for r in sent_rows:
+        nums = r.get("_numbers") or ([r["invoiceNumber"].upper()] if r.get("invoiceNumber") else [])
+        if nums:
+            r["_paid"] = all(n in paid_in_app or n in in_paid for n in nums)
+    # one sheet per currency only when the client's own tracker does it that way
+    split = any((r.data or {}).get("_currency") for r in uploaded if r.kind in ("SENT_INV", "OUT_INV", "PAID"))
+    return {"_bh": any(k.startswith("BH_") for k in by_kind), "_split": split, "SENT_WCC": sent_wcc, "OUT_WCC": out_wcc, "SENT_INV": sent_rows, "OUT_INV": out_rows, "PAID": paid_rows,
             "_wcc_groups": wcc_groups(out_wcc, [r for r in uploaded if r.kind == "OUT_WCC"]),
             "_clients": clients}
 
 
 def _row_currencies(r, doc_by_number) -> list:
     """Which currency sheet(s) a row goes on."""
-    if r.get("_currency") in ("USD", "NGN"):
-        return [r["_currency"]]
+    for k in ("_currency", "currency"):
+        if r.get(k) in ("USD", "NGN"):
+            return [r[k]]
     curs = [c for c, sfx in (("USD", "Usd"), ("NGN", "Ngn"))
             if any(ti._num(v) for k, v in r.items() if k.endswith(sfx) and not k.startswith("_"))]
     return curs or [_cur_of(r, doc_by_number)]
@@ -333,6 +351,41 @@ def _cur_of(r, doc_by_number):
     return "USD"  # BORR/Helix trackers are mostly dollars
 
 
+def _bh_to_sent(r, doc_by_number):
+    sfx = "Usd" if _cur_of(r, doc_by_number) == "USD" else "Ngn"
+    r[f"value{sfx}"] = r.get("invoiceAmount")
+    iso = ti._date(r.get("invoiceDate"))
+    r["month"] = r.get("month") or (date.fromisoformat(iso).strftime("%b %Y") if iso else "")
+
+
+# BORR/Helix layout: the same columns on every sheet
+def bh_cols(cur):
+    return [
+        ("S/N", "sn", N), ("Name", "customer", T), ("Service Description", "serviceType", T),
+        ("Invoice Number", "invoiceNumber", T), ("Invoice Date", "invoiceDate", D),
+        (f"Invoice Amount ({cur})", "invoiceAmount", M), ("Mark Up", "markup", M), (f"7.5% Vat ({cur})", "vat", M),
+        (f"Gross Amount ({cur})", "gross", M), ("Submission Date", "submittedDate", D), ("Payment Date", "expectedDate", D),
+        ("No of Days", "days", N), ("WHT Deducted", "wht", M), ("NCD", "ncd", M), ("Net Amount Receivable", "net", M),
+        ("Payment Date", "paymentDate", D), ("Bank", "bank", T), ("Remark", "remark", T),
+    ]
+
+
+def _bh_rows(rows, role):
+    """Copies with the Remark column the BORR way."""
+    out = []
+    for r in rows:
+        r = dict(r)
+        if role == "ALL":
+            if "_paid" in r:
+                r["remark"] = "PAID" if r["_paid"] else "UNPAID"
+        elif role == "OUT":
+            r["remark"] = "UNPAID"
+        else:
+            r["remark"] = r.get("paymentRef") or r.get("paymentAdvice") or r.get("remark") or ""
+        out.append(r)
+    return out
+
+
 def _bh_to_out(r, doc_by_number):
     sfx = "Usd" if _cur_of(r, doc_by_number) == "USD" else "Ngn"
     r[f"invoiced{sfx}"] = r.get("gross") or r.get("invoiceAmount")
@@ -363,8 +416,24 @@ def layout(data, tracker_type="INVOICES") -> list:
     """[(sheet title, kind, columns, rows)] in the tracker's order, for one tracker type."""
     out = []
     if tracker_type == "WCC":
+        out.append(("Sent WCC", "SENT_WCC", SHEET_BY_KIND["SENT_WCC"][1], data["SENT_WCC"]))
         for title, rows in data.get("_wcc_groups") or [("Outstanding WCC", data["OUT_WCC"])]:
             out.append((title, "OUT_WCC", SHEET_BY_KIND["OUT_WCC"][1], rows))
+        return out
+    if not data.get("_split") and not data.get("_bh"):
+        # both currencies side by side on each sheet, like most clients' trackers
+        for kind, title in (("SENT_INV", "Sent Invoices"), ("OUT_INV", "Outstanding Invoices"),
+                            ("PAID", "Payment Analysis")):
+            out.append((title, kind, SHEET_BY_KIND[kind][1], data[kind]))
+        return out
+    if data.get("_bh"):
+        # BORR/Helix: their own columns; same sheet names as everyone else
+        for kind, label, role, out_kind in (("SENT_INV", "All Invoices", "ALL", "BH_ALL"),
+                                            ("OUT_INV", "Outstanding Invoices", "OUT", "BH_OUT"),
+                                            ("PAID", "Payment Analysis", "PAID", "BH_PAID")):
+            for cur in ("USD", "NGN"):
+                rows = [r for r in data[kind] if cur in r.get("_currencies", [cur])]
+                out.append((f"{label} {cur}", out_kind, bh_cols(cur), _bh_rows(rows, role)))
         return out
     for kind, label in (("SENT_INV", "All Invoices"), ("OUT_INV", "Outstanding Invoices")):
         for cur in ("USD", "NGN"):
@@ -399,7 +468,7 @@ def excel(data, tracker_type="INVOICES") -> bytes:
             cell.font, cell.fill = bold_white, head_fill
             cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
         if kind == "PAID":
-            first = next(i for i, c in enumerate(cols, start=1) if c[1] == "paymentAdvice")
+            first = next(i for i, c in enumerate(cols, start=1) if c[1] == "paymentDate")
             ws.merge_cells(start_row=1, start_column=first, end_row=1, end_column=first + 2)
         ws.row_dimensions[1].height = 32
         for i, r in enumerate(rows, start=1):
@@ -426,7 +495,8 @@ def excel(data, tracker_type="INVOICES") -> bytes:
                     cell.fill = app_fill
         # totals
         tr = len(rows) + 2
-        ws.cell(row=tr, column=4, value="Total").font = Font(bold=True)
+        label_col = next((i for i, c in enumerate(cols, start=1) if c[1] == "customer"), 4)
+        ws.cell(row=tr, column=label_col, value="Total").font = Font(bold=True)
         for c, (_, _, typ) in enumerate(cols, start=1):
             if typ == M and rows:
                 col = get_column_letter(c)

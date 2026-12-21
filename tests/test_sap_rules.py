@@ -67,3 +67,15 @@ def test_bulk_posting_date():
     assert bulk(inv(period="Nov 2026", created_at=made_nov, invoice_date="2026-11-20")) == date(2026, 11, 20)
     # February month-end
     assert bulk(inv(period="FEBRUARY 2026", created_at=made_dec, invoice_date="2026-03-01")) == date(2026, 2, 28)
+
+
+def test_location_amount_shared_over_line_products():
+    """Products picked per location line: the invoice's part is shared by line amounts and adds up exactly."""
+    from decimal import Decimal as D
+
+    ns = _load()
+    ns["round2"] = lambda v: D(v).quantize(D("0.01"))
+    share = ns["_share"]
+    out = share([("6001", D("300")), ("6002", D("700"))], D("1000.01"))
+    assert out == [("6001", D("300.00")), ("6002", D("700.01"))]
+    assert share([("6001", D("5"))], D("99.999")) == [("6001", D("100.00"))]

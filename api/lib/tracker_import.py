@@ -11,6 +11,11 @@ row, whatever the sheet is called):
   PAID      Payment analysis         invoice no, VAT/WHT/NCD, amount receivable, status
   BH_OUT    BORR/Helix outstanding   invoice no, invoice/submission/payment dates, WHT, NCD, net, bank
   BH_PAID   BORR/Helix payment       invoice no, WHT, net, payment date, bank
+  BH_ALL    BORR/Helix all invoices  same columns as BH_OUT; a list only: it never marks anything paid or unpaid
+
+BORR/Helix sheets are told apart from other layouts by their headers, and from each other by
+the sheet name (payment analysis / outstanding / anything else = all invoices). A sheet whose
+name says nothing defaults to "all invoices", the kind that changes nothing.
 
 Every row is kept (TrackerRow) so the offline tracker can be seen next to the
 app. Rows with an invoice number also update the app:
@@ -52,7 +57,7 @@ def _norm(h) -> str:
 COMMON = {
     "s n": "sn", "s no": "sn",
     "month of service": "month",
-    "type of service": "serviceType",
+    "type of service": "serviceType", "month of service +1": "serviceType",
     "customer name": "customer", "name": "customer",
     "value of work done naira": "valueNgn",
     "value of work done usd": "valueUsd",
@@ -68,7 +73,8 @@ SPECS = {
         "invoice no": "invoiceNumber", "status": "status",
         # merged over 3 columns: payment advice number(s), payment date, notes
         "remarks payment advice": "paRemark1", "remarks payment advice +1": "paRemark2",
-        "remarks payment advice +2": "paRemark3",
+        "remarks payment advice +2": "paRemark3", "remarks payment advice +3": "paRemark4",
+        "remarks payment advice +4": "paRemark5",
     },
     "OUT_INV": {
         "invoiced amount submitted naira": "invoicedNgn", "invoiced amount submitted usd": "invoicedUsd",
@@ -88,6 +94,7 @@ SPECS = {
         "wht deducted": "wht", "ncd": "ncd", "net amount receivable": "net", "payment date 2": "paymentDate",
         "bank": "bank", "remark": "remark", "aging": "aging",
     },
+    "BH_ALL": {},  # filled in below: same columns as BH_OUT
     "BH_PAID": {
         "service description": "serviceType", "invoice number": "invoiceNumber", "invoice date": "invoiceDate",
         "invoice amount usd": "invoiceAmount", "invoice amount ngn": "invoiceAmount",
@@ -98,6 +105,10 @@ SPECS = {
     },
     "SENT_INV": {"invoice no": "invoiceNumber", "invoice number": "invoiceNumber"},
 }
+SPECS["BH_ALL"] = dict(SPECS["BH_OUT"])
+SPECS["BH_PAID"]["remark"] = "remark"
+SPECS["BH_OUT"]["aging days"] = "aging"
+SPECS["BH_ALL"]["aging days"] = "aging"
 # how each kind is recognised: all of these (normalised) headers must be present
 SIGNATURES = [
     ("PAID", {"amount receivable naira", "invoice no"}),
@@ -116,12 +127,13 @@ KIND_LABELS = {
     "PAID": "Payment analysis",
     "BH_OUT": "BORR/Helix outstanding",
     "BH_PAID": "BORR/Helix payment analysis",
+    "BH_ALL": "BORR/Helix all invoices",
 }
 PAYMENT_KINDS = {"PAID", "BH_PAID"}
 
 # the two trackers are uploaded and downloaded separately
 TRACKER_TYPES = {
-    "INVOICES": {"SENT_INV", "OUT_INV", "PAID", "BH_OUT", "BH_PAID"},
+    "INVOICES": {"SENT_INV", "OUT_INV", "PAID", "BH_OUT", "BH_PAID", "BH_ALL"},
     "WCC": {"OUT_WCC", "SENT_WCC"},
 }
 TRACKER_TYPE_LABELS = {"INVOICES": "invoice tracker", "WCC": "WCC tracker"}
@@ -147,6 +159,19 @@ def _headers(cells):
             n = f"{last} +{extra}"
         out.append(n)
     return out
+
+
+def _bh_payment_ref(headers, cells, r):
+    """BORR payment analysis: the remarks area (several unnamed columns) holds the batch total and a
+    posting reference like "POSTED-SAP-1432". Keeps the reference text; never treats it as a payment advice."""
+    start = next((i for i, h in enumerate(headers) if h.startswith(("remaks", "remarks", "remark"))), None)
+    if start is None:
+        return
+    for v in cells[start:]:
+        if isinstance(v, str) and v.strip() and v.strip() != "**":
+            r["paymentRef"] = v.strip()[:200]
+            r.pop("remark", None)
+            return
 
 
 CUR_WORDS = re.compile(r"\b(naira|ngn|usd|dollars?)\b")
@@ -176,13 +201,20 @@ def sheet_currency(title: str, headers) -> str | None:
 
 
 # sheets named like the tracker's own tabs ("All Invoices USD", "Outstanding WCC - Agbami", ...)
+OUTSTANDING = re.compile(r"\bou\w*an\w*d")  # outstanding, oustanading, outsanding ...
+
+
+def _is_outstanding_title(t: str) -> bool:
+    return bool(OUTSTANDING.search(t))
+
+
 def _kind_from_title(title: str):
     t = _norm(title)
     if "payment" in t and "analysis" in t:
         return "PAID"
-    if "outstanding" in t and "wcc" in t:
+    if _is_outstanding_title(t) and "wcc" in t:
         return "OUT_WCC"
-    if "outstanding" in t and "inv" in t:
+    if _is_outstanding_title(t) and "inv" in t:
         return "OUT_INV"
     if "sent" in t and "wcc" in t:
         return "SENT_WCC"
@@ -203,9 +235,14 @@ INVOICE_HEADERS = {"invoice no", "invoice number"}
 
 def _kind(headers, title=""):
     hs = set(headers)
-    for kind, need in SIGNATURES:
-        if kind.startswith("BH_") and need <= hs:
-            return kind
+    if any(kind.startswith("BH_") and need <= hs for kind, need in SIGNATURES):
+        # BORR/Helix layout: the sheet name says which list it is
+        t = _norm(title)
+        if "payment" in t and "analysis" in t:
+            return "BH_PAID"
+        if _is_outstanding_title(t):
+            return "BH_OUT"
+        return "BH_ALL"
     bare = {_bare(h) for h in hs if h}
     # a header row must at least name the customer or the invoice
     if not (bare & ({"customer name", "name"} | INVOICE_HEADERS)):
@@ -264,6 +301,8 @@ def read_workbook(data: bytes):
                         r[f] = v
                         if f in ("invoiceAmount", "gross", "vat") and h.endswith((" usd", " ngn")):
                             r["currency"] = h[-3:].upper()
+                if kind == "BH_PAID":
+                    _bh_payment_ref(headers, cells2, r)
                 _split_remarks(r)
                 # skip blank and total lines
                 if not (r.get("customer") or r.get("invoiceNumber")):
@@ -281,20 +320,42 @@ def read_workbook(data: bytes):
 # ---------------------------------------------------------------- values
 
 
+CURRENCY_LABELS = {"usd", "ngn", "naira", "dollar", "dollars", "usd ngn", "ngn usd"}
+POSTING_REF = re.compile(r"\b(posted|sap)\b|^ref:", re.I)
+
+
 def _split_remarks(r):
-    """The 'Remarks-Payment Advice' cells: a date is the payment date, text is the payment advice."""
-    texts = []
-    for k in ("paRemark1", "paRemark2", "paRemark3"):
+    """
+    The 'Remarks-Payment Advice' cells (several columns under one merged header):
+      a date            the payment date
+      a number          the amount received for the batch (kept as a note, never a payment advice)
+      "POSTED-SAP-123"  the posting reference (kept, never a payment advice)
+      "USD" / "NGN"     column labels: ignored
+      other text        the payment advice
+    """
+    texts, amounts = [], []
+    for k in ("paRemark1", "paRemark2", "paRemark3", "paRemark4", "paRemark5"):
         v = r.pop(k, None)
         if v in (None, ""):
             continue
-        d = None if isinstance(v, (int, float, Decimal)) else _date(v)  # numbers are PA numbers, not dates
+        if isinstance(v, (int, float, Decimal)):
+            amounts.append(f"{float(v):,.2f}")
+            continue
+        d = _date(v)
         if d and not r.get("paymentDate"):
             r["paymentDate"] = d
+            continue
+        t = _text(v)
+        if not t or t.lower() in CURRENCY_LABELS or t == "**":
+            continue
+        if POSTING_REF.search(t):
+            r["paymentRef"] = t[:200]
         else:
-            texts.append(_text(v) if not isinstance(v, (int, float)) else str(v))
+            texts.append(t)
     if texts:
         r["paymentAdvice"] = " ".join(texts)
+    if amounts:
+        r["batchAmounts"] = ", ".join(amounts)
 
 
 def _num(v):
@@ -394,7 +455,14 @@ def _is_paid_row(kind, r):
 # ---------------------------------------------------------------- regularisation: outstanding on the tracker
 
 
+def _says_paid(r) -> bool:
+    text = " ".join(str(r.get(k) or "") for k in ("remark", "status")).lower()
+    return "paid" in text and "unpaid" not in text and "part" not in text
+
+
 def _outstanding_row(kind, r) -> bool:
+    if _says_paid(r):
+        return False
     return kind == "OUT_INV" or (kind == "BH_OUT" and not _is_paid_row("BH_OUT", r))
 
 
@@ -754,7 +822,8 @@ def _update_doc(kind, r, doc_type, obj, counts, import_id):
                     **{fk: obj.id}, payment_date=pay_date, gross_amount=gross if gross is not None else net,
                     wht_amount=wht, ncd_amount=ncd, net_amount_received=net if net is not None else gross,
                     reference=" - ".join(
-                        x for x in ("From offline tracker", str(r.get("paymentAdvice") or ""), str(r.get("bank") or "")) if x
+                        x for x in ("From offline tracker", str(r.get("paymentAdvice") or ""), str(r.get("paymentRef") or ""),
+                                  str(r.get("bank") or "")) if x
                     )[:200],
                 )
                 counts["payments"] += 1
