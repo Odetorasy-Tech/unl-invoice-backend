@@ -67,6 +67,8 @@ class SeBody(serializers.Serializer):
     amountNgn = serializers.DecimalField(max_digits=20, decimal_places=2, required=False, allow_null=True)
     seDate = serializers.DateField(required=False, allow_null=True)
     notes = serializers.CharField(required=False, allow_blank=True, default="")
+    # moving an invoiced SE to the right WCC (it was linked to the wrong one): why
+    correctionReason = serializers.CharField(required=False, allow_blank=True, default="")
 
 
 def _changes(se, b) -> list:
@@ -79,17 +81,32 @@ def _changes(se, b) -> list:
     return out
 
 
-def _guard_link(se, b):
-    """An SE keeps the WCC/PFI it was issued against. Correcting a wrong link is allowed only
-    before anything depends on it (no invoices, no excess used)."""
+def _guard_link(se, b, user=None):
+    """
+    An SE keeps the WCC/PFI it was issued against. A wrong link can still be corrected:
+    - not invoiced yet: freely
+    - invoiced: by an approver or admin, with a reason (kept in the SE's history)
+    - never while its excess is used elsewhere (reverse those uses first)
+    Returns the correction reason when one was needed.
+    """
     new = b.get("wccId")
     if se.id is None or (se.wcc_id or None) == (new or None) or (not se.wcc_id and not se.pfi_id):
-        return
+        return None
     from api.lib import reconcile
+    from api.lib.permissions import denied_message, has_role
 
-    if se_lib.invoices_by_se([se.se_number]).get(se.se_number) or reconcile.active(se_id=se.id).exists():
-        raise ApiError(f"SE {se.se_number} is invoiced (or its excess is used), so it stays with the WCC/PFI it was "
-                       "issued against. Use its excess to cover other WCCs instead.", 400)
+    if reconcile.active(se_id=se.id, kind="EXCESS").exists():
+        raise ApiError(f"SE {se.se_number}'s excess is used on other WCCs. Reverse those uses first (Reconcile page, "
+                       "Excess history), then change its WCC.", 400)
+    if not se_lib.invoices_by_se([se.se_number]).get(se.se_number):
+        return None
+    reason = (b.get("correctionReason") or "").strip()
+    if not reason:
+        raise ApiError(f"SE {se.se_number} is already invoiced. To move it to the right WCC, say why the link was "
+                       "wrong (it is kept in the SE's history).", 409)
+    if not has_role(user, "APPROVER"):
+        raise ApiError(denied_message(user, "APPROVER"), 403)
+    return reason
 
 
 def _apply(se, b):
@@ -165,7 +182,7 @@ def service_entry_item(request, se_id):
     from api.lib import reconcile
 
     with transaction.atomic():
-        _guard_link(se, b)
+        reason = _guard_link(se, b, request.user)
         changes = _changes(se, b)
         old_number, old_wcc = se.se_number, se.wcc_id
         se_lib.rename(se, number)  # also updates invoices and WCC lines that carry the old number
@@ -174,7 +191,8 @@ def service_entry_item(request, se_id):
         if number != old_number:
             changes.append(f"number: {old_number} to {number}")
         if (old_wcc or None) != (se.wcc_id or None):
-            changes.append(f"WCC link: {old_wcc or '-'} to {se.wcc_id or '-'}")
+            changes.append(f"WCC link corrected: {old_wcc or '-'} to {se.wcc_id or '-'}"
+                           + (f" (reason: {reason})" if reason else ""))
         if changes:
             reconcile.log(se.id, "AMENDED", "; ".join(changes), request.user)
     return Response(_serialize([se])[0])
