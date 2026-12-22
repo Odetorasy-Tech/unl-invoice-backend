@@ -328,6 +328,7 @@ class Invoice(Unmanaged):
     due_date = models.TextField(null=True, blank=True)
     rejected_date = models.TextField(null=True, blank=True)
     resubmitted_date = models.TextField(null=True, blank=True)
+    payment_terms_days = models.IntegerField(null=True, blank=True)  # migration 0029; empty = client's default
     posted = models.BooleanField(default=False)
     sap_sales_order_number = models.TextField(null=True, blank=True)
     sap_invoice_number = models.TextField(null=True, blank=True)
@@ -397,6 +398,7 @@ class LocationInvoice(Unmanaged):
     posted = models.BooleanField(default=False)
     paid = models.BooleanField(default=False)
     sent_date = models.TextField(null=True, blank=True)
+    payment_terms_days = models.IntegerField(null=True, blank=True)  # migration 0029; empty = client's default
     due_date = models.TextField(null=True, blank=True)
     rejected_date = models.TextField(null=True, blank=True)
     resubmitted_date = models.TextField(null=True, blank=True)
@@ -538,7 +540,7 @@ class Wcc(Unmanaged):
     # Currency (migration 0025): the WCC value is in value_currency; split_percent of it goes to the
     # other currency at fx_rate (naira per dollar, the location's rate when it was worked out).
     # alloc_usd / alloc_ngn = what must be covered in each currency (kept for history).
-    value_currency = models.TextField(null=True, blank=True)  # USD | NGN; empty = older WCC (totals as typed)
+    value_currency = models.TextField(null=True, blank=True)  # USD | NGN | BOTH (dual); empty = older WCC (totals as typed)
     split_enabled = models.BooleanField(default=False)
     split_percent = models.DecimalField(max_digits=7, decimal_places=4, null=True, blank=True)
     fx_rate = models.DecimalField(max_digits=20, decimal_places=4, null=True, blank=True)

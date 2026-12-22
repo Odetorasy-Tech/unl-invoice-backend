@@ -1,9 +1,16 @@
 """
 WCC currency split.
 
-A WCC's value is entered in one currency (value_currency, from its lines'
-total in that currency). Optionally split_percent of it is paid in the other
-currency, at the location's exchange rate (naira per 1 US dollar):
+A WCC is single or dual currency (value_currency):
+
+  USD / NGN  the value is in that currency (its lines' total in it). Optionally
+             split_percent of it is paid in the other currency, at the exchange
+             rate (naira per 1 US dollar; the location's, unless typed on the WCC).
+  BOTH       dual currency: the USD and NGN amounts are as on the lines (for
+             example rates in both currencies, or reimbursable in one currency and
+             mark-up in the other). No split.
+
+Split examples:
 
     USD value, 20% to NGN:  USD = value x 80%,  NGN = value x 20% x rate
     NGN value, 20% to USD:  NGN = value x 80%,  USD = value x 20% / rate
@@ -51,8 +58,17 @@ def apply(w, refresh_rate=False, rate_override=None):
     The rate is the location's by default; rate_override (typed on the WCC) replaces it for this WCC."""
     if not w.value_currency:
         return
-    if w.value_currency not in ("USD", "NGN"):
-        raise ApiError("The WCC value currency must be USD or NGN.", 400)
+    if w.value_currency not in ("USD", "NGN", "BOTH"):
+        raise ApiError("The WCC currency must be USD, NGN, or USD and NGN.", 400)
+    if w.value_currency == "BOTH":
+        w.split_enabled, w.split_percent = False, None
+        w.alloc_usd, w.alloc_ngn = _d(w.total_usd).quantize(CENT), _d(w.total_ngn).quantize(CENT)
+        return
+    other = "NGN" if w.value_currency == "USD" else "USD"
+    other_total = _d(w.total_ngn if other == "NGN" else w.total_usd)
+    if other_total:
+        raise ApiError(f"This WCC has amounts in both USD and NGN on its lines. Pick \"USD and NGN\" "
+                       f"as its currency, or take the {other} amounts off the lines.", 400)
     pct = _d(w.split_percent) if w.split_enabled else ZERO
     if pct < 0 or pct > HUNDRED:
         raise ApiError("The split must be between 0% and 100%.", 400)
