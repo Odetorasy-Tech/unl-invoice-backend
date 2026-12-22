@@ -805,11 +805,20 @@ def _update_doc(kind, r, doc_type, obj, counts, import_id):
         obj.sent_date = submitted
         fields.append("sent_date")
         counts["sentDates"] += 1
-    expected = _date(r.get("expectedDate"))
-    if expected and hasattr(obj, "due_date") and not obj.due_date:
-        obj.due_date = expected
-        fields.append("due_date")
-        counts["dueDates"] += 1
+    if hasattr(obj, "due_date"):
+        # due date follows the app's rule (sent date + payment terms); the tracker's date only
+        # where the app can't work one out
+        from api.lib import due_dates
+        from api.models import Client
+
+        before = obj.due_date
+        due_dates.refresh(obj, Client.objects.filter(id=obj.client_id).first())
+        expected = _date(r.get("expectedDate"))
+        if not obj.due_date and expected:
+            obj.due_date = expected
+        if obj.due_date != before:
+            fields.append("due_date")
+            counts["dueDates"] += 1
     if (kind in PAYMENT_KINDS or kind == "BH_OUT") and _is_paid_row(kind, r):
         model, fk = PAYMENT_MODEL[doc_type]
         if not model.objects.filter(**{fk: obj.id}).exists() and not getattr(obj, "paid", False):

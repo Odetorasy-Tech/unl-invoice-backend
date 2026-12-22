@@ -8,7 +8,7 @@ from rest_framework import serializers
 from rest_framework.decorators import api_view
 from rest_framework.response import Response
 
-from api.lib import banks
+from api.lib import banks, due_dates
 from api.lib import service_entries as se_lib
 from api.lib.calc import (
     D,
@@ -65,6 +65,8 @@ class PreviewBody(serializers.Serializer):
 class CreateBody(PreviewBody):
     preparedBy = Nullable.str()
     invoiceNumber = Nullable.str()
+    # own payment terms (days); empty = the client's default
+    paymentTermsDays = serializers.IntegerField(required=False, allow_null=True, min_value=0, max_value=3650)
 
 
 class UpdateBody(serializers.Serializer):
@@ -77,6 +79,7 @@ class UpdateBody(serializers.Serializer):
     invoiceNumber = Nullable.str()
     rateHours = RateHoursBody(many=True, required=False)
     cateringQuantities = CateringQtyBody(many=True, required=False)
+    paymentTermsDays = serializers.IntegerField(required=False, allow_null=True, min_value=0, max_value=3650)
 
 
 class LocationTrackingBody(serializers.Serializer):
@@ -405,6 +408,9 @@ def location_invoices(request):
                 paid=False,
             )
             _write_lines(inv.id, split)
+            inv.payment_terms_days = body.get("paymentTermsDays")
+            due_dates.refresh(inv, client)
+            inv.save(update_fields=["payment_terms_days", "due_date"])
             created.append(inv)
     return Response([detail(i) for i in created], status=201)
 
@@ -452,6 +458,9 @@ def location_invoice_item(request, invoice_id):
         inv.total = match["total"]
         if body.get("invoiceNumber"):
             inv.invoice_number = body["invoiceNumber"]
+        if "paymentTermsDays" in body:
+            inv.payment_terms_days = body.get("paymentTermsDays")
+        due_dates.refresh(inv, Client.objects.filter(id=inv.client_id).first())
         inv.updated_at = timezone.now()
         inv.save()
         keep = _old_line_products(inv.id)
@@ -468,7 +477,7 @@ def tracking(request, invoice_id):
     if not inv:
         raise ApiError("Not found", 404)
     client = Client.objects.filter(id=inv.client_id).first()
-    apply_tracking(inv, body, client.payment_terms_days if client else 15)
+    apply_tracking(inv, body, client)
     return Response(detail(inv))
 
 

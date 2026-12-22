@@ -8,7 +8,7 @@ from rest_framework import serializers
 from rest_framework.decorators import api_view
 from rest_framework.response import Response
 
-from api.lib import banks
+from api.lib import banks, due_dates
 from api.lib import service_entries as se_lib
 from api.lib.calc import D, HUNDRED, calc_invoice_totals, round2
 from api.lib.errors import ApiError
@@ -64,6 +64,8 @@ class InvoiceBody(serializers.Serializer):
     splitCurrency = serializers.ChoiceField(choices=["NGN", "USD"], required=False, allow_null=True)
     # pro forma: no bank details, kept out of SAP/reports/tracking (create only)
     isProforma = serializers.BooleanField(required=False, default=False)
+    # own payment terms (days); empty = the client's default
+    paymentTermsDays = serializers.IntegerField(required=False, allow_null=True, min_value=0, max_value=3650)
 
 
 class TrackingBody(serializers.Serializer):
@@ -130,6 +132,7 @@ def _core_fields(body, line_items, markup):
         "markup_amount": body.get("markupAmount") or None,
         "apply_vat_on_subtotal": body["applyVatOnSubtotal"],
         "line_items": line_items,
+        **({"payment_terms_days": body.get("paymentTermsDays")} if "paymentTermsDays" in body else {}),
     }
 
 
@@ -253,6 +256,7 @@ def create_invoices(body, user) -> list:
                         total=t["total"],
                     )
                 )
+        _set_due_dates(created)
         return created
 
     account = None if proforma else banks.resolve_bank(body["clientId"], body["currency"], body.get("bankAccountId"))
@@ -268,7 +272,15 @@ def create_invoices(body, user) -> list:
         vat=t["vat"],
         total=t["total"],
     )
+    _set_due_dates([inv])
     return [inv]
+
+
+def _set_due_dates(invoices):
+    client = Client.objects.filter(id=invoices[0].client_id).first() if invoices else None
+    for i in invoices:
+        due_dates.refresh(i, client)
+        i.save(update_fields=["due_date"])
 
 
 @api_view(["GET"])
@@ -349,6 +361,7 @@ def invoice_item(request, invoice_id):
     inv.split_amount = round2(t["subTotalB"] * factor) if inv.is_split else None
     inv.vat = round2(t["vat"] * factor)
     inv.total = t["total"]
+    due_dates.refresh(inv, Client.objects.filter(id=inv.client_id).first())
     inv.updated_at = timezone.now()
     inv.save()
     return Response(serialize_invoice(inv))
@@ -360,27 +373,19 @@ def tracking(request, invoice_id):
     inv = Invoice.objects.select_related("client").filter(id=invoice_id).first()
     if not inv:
         raise ApiError("Not found", 404)
-    apply_tracking(inv, body, inv.client.payment_terms_days)
+    apply_tracking(inv, body, inv.client)
     return Response(serialize_invoice(inv))
 
 
-def apply_tracking(inv, body, terms_days):
-    """Shared by invoices and location invoices (same due-date rules)."""
+def apply_tracking(inv, body, client):
+    """Shared by invoices and location invoices. Due date: see api.lib.due_dates."""
     if "sentDate" in body:
         inv.sent_date = body["sentDate"] or None
-        if body["sentDate"]:
-            if not inv.resubmitted_date:
-                inv.due_date = calc_due_date(body["sentDate"], terms_days)
-        else:
-            inv.due_date = None
     if "rejectedDate" in body:
         inv.rejected_date = body["rejectedDate"] or None
     if "resubmittedDate" in body:
         inv.resubmitted_date = body["resubmittedDate"] or None
-        if body["resubmittedDate"]:
-            inv.due_date = calc_due_date(body["resubmittedDate"], terms_days)
-        elif inv.sent_date:
-            inv.due_date = calc_due_date(inv.sent_date, terms_days)
+    due_dates.refresh(inv, client)
     if body.get("posted") is not None:
         inv.posted = body["posted"]
     if body.get("paid") is not None:

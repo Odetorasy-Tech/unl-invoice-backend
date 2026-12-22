@@ -81,9 +81,25 @@ def client_detail(request, client_id):
     # Breakdown flags only make sense with WCC on; switching WCC off clears them.
     client.uses_catering_breakdown = bool(body.get("usesWcc")) and bool(body.get("usesCateringBreakdown"))
     client.uses_rig_rate_breakdown = bool(body.get("usesWcc")) and bool(body.get("usesRigRateBreakdown"))
+    old_terms = Client.objects.filter(id=client.id).values_list("payment_terms_days", flat=True).first()
     client.updated_at = timezone.now()
     client.save()
+    if old_terms != client.payment_terms_days:
+        _refresh_due_dates(client)
     return Response(serialize(client))
+
+
+def _refresh_due_dates(client):
+    """New default payment terms: unpaid invoices that follow the default get their due date moved."""
+    from api.lib import due_dates
+    from api.models import Invoice, LocationInvoice
+
+    for model in (Invoice, LocationInvoice):
+        for doc in model.objects.filter(client_id=client.id, paid=False, payment_terms_days__isnull=True):
+            new = due_dates.due_date(doc, client)
+            if new and new != doc.due_date:
+                doc.due_date = new
+                doc.save(update_fields=["due_date"])
 
 
 class DefaultBanksBody(serializers.Serializer):

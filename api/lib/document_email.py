@@ -204,14 +204,14 @@ def _sender_values(user):
     }
 
 
-def _mark_sent(model, ids, terms_days):
+def _mark_sent(model, ids, client):
     """Sending to the client counts as submission: fill an empty sent date (due date follows)."""
     from api.views.invoices import apply_tracking
 
     today = datetime.now(LAGOS).date().isoformat()
     for obj in model.objects.filter(id__in=ids):
         if not obj.sent_date:
-            apply_tracking(obj, {"sentDate": today}, terms_days)
+            apply_tracking(obj, {"sentDate": today}, client)
 
 
 def _amounts(pairs):
@@ -281,7 +281,7 @@ def invoice_bundle(invoice_id, user) -> Bundle:
         ids,
         values,
         items,
-        on_sent_to_client=lambda: _mark_sent(Invoice, ids, client.payment_terms_days),
+        on_sent_to_client=lambda: _mark_sent(Invoice, ids, client),
     )
 
 
@@ -333,7 +333,7 @@ def location_batch_bundle(split_batch_id, user) -> Bundle:
         ids,
         values,
         items,
-        on_sent_to_client=lambda: _mark_sent(LocationInvoice, ids, client.payment_terms_days),
+        on_sent_to_client=lambda: _mark_sent(LocationInvoice, ids, client),
         location=Location.objects.filter(id=first.location_id).first(),
     )
 
