@@ -285,7 +285,7 @@ def build(client_ids) -> dict:
         loc = loc_names.get(w.location_id, "")
         if sent and not on_tracker(sent_wcc, w):
             sent_wcc.append(_wcc_row(w, customer(w), sent, loc))
-        if statuses.get(w.id) in ("NO_SE", "SE_UNRECONCILED", "PARTLY_COVERED") and not on_tracker(out_wcc, w):
+        if statuses.get(w.id) in ("RAISED_SENT", "PARTIAL_SE") and not on_tracker(out_wcc, w):
             out_wcc.append(_wcc_row(w, customer(w), sent, loc))
     for r in sent_wcc:
         if r["_source"] == "Tracker":
@@ -413,7 +413,10 @@ def _cols_for(cols, cur):
 
 
 def layout(data, tracker_type="INVOICES") -> list:
-    """[(sheet title, kind, columns, rows)] in the tracker's order, for one tracker type."""
+    """[(sheet title, kind, columns, rows)] in the tracker's order, for one tracker type
+    (FULL = the invoice tracker's sheets, then the WCC tracker's)."""
+    if tracker_type == "FULL":
+        return layout(data, "INVOICES") + layout(data, "WCC")
     out = []
     if tracker_type == "WCC":
         out.append(("Sent WCC", "SENT_WCC", SHEET_BY_KIND["SENT_WCC"][1], data["SENT_WCC"]))
@@ -513,6 +516,6 @@ def excel(data, tracker_type="INVOICES") -> bytes:
 
 def file_name(clients: dict, tracker_type="INVOICES") -> str:
     codes = "-".join(sorted(c.code for c in clients.values())) or "TRACKER"
-    what = "WCC Schedule" if tracker_type == "WCC" else "Invoice Schedule"
+    what = {"WCC": "WCC Schedule", "FULL": "Full Tracker"}.get(tracker_type, "Invoice Schedule")
     return f"{codes} {what} {today().strftime('%d-%m-%Y')}.xlsx"
 

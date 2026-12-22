@@ -33,8 +33,10 @@ def _add_missing(data) -> bool:
 MAX_BYTES = 15 * 1024 * 1024
 
 
-def _type(source) -> str:
+def _type(source, allow_full=False) -> str:
     t = str(source.get("trackerType") or "INVOICES").strip().upper()
+    if allow_full and t == "FULL":
+        return t
     if t not in ti.TRACKER_TYPES:
         raise ApiError("Pick which tracker this is: the invoice tracker or the WCC tracker.", 400)
     return t
@@ -109,7 +111,7 @@ def do_import(request):
 def schedule(request):
     """How many rows each schedule sheet would have, and how many the app adds."""
     ids = _client_ids(request.query_params)
-    tracker_type = _type(request.query_params)
+    tracker_type = _type(request.query_params, allow_full=True)
     data = sched.build(ids)
     return Response({"sheets": sched.summary(data, tracker_type),
                      "fileName": sched.file_name(data["_clients"], tracker_type)})
@@ -118,7 +120,7 @@ def schedule(request):
 @api_view(["GET"])
 def schedule_download(request):
     ids = _client_ids(request.query_params)
-    tracker_type = _type(request.query_params)
+    tracker_type = _type(request.query_params, allow_full=True)
     data = sched.build(ids)
     resp = HttpResponse(sched.excel(data, tracker_type), content_type=XLSX)
     resp["Content-Disposition"] = f'attachment; filename="{sched.file_name(data["_clients"], tracker_type)}"'

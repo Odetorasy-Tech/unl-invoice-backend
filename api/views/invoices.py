@@ -1,5 +1,6 @@
 import uuid
 from datetime import date, timedelta
+from decimal import Decimal
 
 from django.db import transaction
 from django.db.models import Sum
@@ -257,6 +258,7 @@ def create_invoices(body, user) -> list:
                     )
                 )
         _set_due_dates(created)
+        _snapshot_proformas(created)
         return created
 
     account = None if proforma else banks.resolve_bank(body["clientId"], body["currency"], body.get("bankAccountId"))
@@ -273,6 +275,7 @@ def create_invoices(body, user) -> list:
         total=t["total"],
     )
     _set_due_dates([inv])
+    _snapshot_proformas([inv])
     return [inv]
 
 
@@ -362,6 +365,8 @@ def invoice_item(request, invoice_id):
     inv.vat = round2(t["vat"] * factor)
     inv.total = t["total"]
     due_dates.refresh(inv, Client.objects.filter(id=inv.client_id).first())
+    if inv.is_proforma:  # still a pro forma: its value can still change
+        inv.pfi_currency, inv.pfi_value = pfi_snapshot(inv)
     inv.updated_at = timezone.now()
     inv.save()
     return Response(serialize_invoice(inv))
@@ -486,10 +491,27 @@ def convert_proforma(request, invoice_id):
             i.bank_account_id = account.id
             i.bank_account_snapshot = banks.snapshot(account)
             i.updated_at = timezone.now()
+            if i.pfi_value is None:  # keep the value it was raised with
+                i.pfi_currency, i.pfi_value = pfi_snapshot(i)
             i.save()
             if i.se_number:
-                se_lib.ensure(i.se_number, client_id=i.client_id, po_number=i.po_number)
+                # the SE was issued against this PFI (the first part if it is split)
+                se_lib.ensure(i.se_number, client_id=i.client_id, po_number=i.po_number, pfi_id=group[0].id)
     return Response([serialize_invoice(i) for i in group])
+
+
+def pfi_snapshot(i):
+    """(currency, value before VAT) of a pro forma as it stands: what its SEs must cover."""
+    if i.is_split and i.split_amount is not None:
+        return i.split_currency or i.currency, round(Decimal(str(i.split_amount)), 2)
+    return i.currency, round(Decimal(str(i.total or 0)) - Decimal(str(i.vat or 0)), 2)
+
+
+def _snapshot_proformas(invoices):
+    for i in invoices:
+        if i.is_proforma:
+            i.pfi_currency, i.pfi_value = pfi_snapshot(i)
+            i.save(update_fields=["pfi_currency", "pfi_value"])
 
 
 @api_view(["GET"])

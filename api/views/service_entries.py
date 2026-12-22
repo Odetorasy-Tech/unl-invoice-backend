@@ -32,6 +32,7 @@ def _se_json(se, invoices, wccs, clients):
         "clientId": se.client_id,
         "clientName": clients.get(se.client_id),
         "wccId": se.wcc_id,
+        "pfiId": se.pfi_id,
         "wccNumber": w.wcc_number if w else None,
         "wccDescription": (w.job_description or "") if w else None,
         "poNumber": se.po_number,
@@ -68,6 +69,29 @@ class SeBody(serializers.Serializer):
     notes = serializers.CharField(required=False, allow_blank=True, default="")
 
 
+def _changes(se, b) -> list:
+    """What an edit changes, for the SE's history."""
+    out = []
+    for label, old, new in (("USD amount", se.amount_usd, b.get("amountUsd")), ("NGN amount", se.amount_ngn, b.get("amountNgn")),
+                            ("SE date", se.se_date, b.get("seDate")), ("PO", se.po_number, (b.get("poNumber") or "").strip())):
+        if str(old or "") != str(new or ""):
+            out.append(f"{label}: {old or '-'} to {new or '-'}")
+    return out
+
+
+def _guard_link(se, b):
+    """An SE keeps the WCC/PFI it was issued against. Correcting a wrong link is allowed only
+    before anything depends on it (no invoices, no excess used)."""
+    new = b.get("wccId")
+    if se.id is None or (se.wcc_id or None) == (new or None) or (not se.wcc_id and not se.pfi_id):
+        return
+    from api.lib import reconcile
+
+    if se_lib.invoices_by_se([se.se_number]).get(se.se_number) or reconcile.active(se_id=se.id).exists():
+        raise ApiError(f"SE {se.se_number} is invoiced (or its excess is used), so it stays with the WCC/PFI it was "
+                       "issued against. Use its excess to cover other WCCs instead.", 400)
+
+
 def _apply(se, b):
     if b.get("wccId"):
         w = Wcc.objects.filter(id=b["wccId"]).first()
@@ -78,7 +102,10 @@ def _apply(se, b):
         se.client_id = w.client_id
     else:
         se.client_id = b.get("clientId")
-    se.wcc_id = b.get("wccId")
+    if b.get("wccId") or not se.pfi_id:
+        se.wcc_id = b.get("wccId")
+    if se.wcc_id:
+        se.pfi_id = None
     se.po_number = (b.get("poNumber") or "").strip()
     se.amount_usd = b.get("amountUsd")
     se.amount_ngn = b.get("amountNgn")
@@ -100,7 +127,7 @@ def service_entries(request):
         if wcc_id := int_param(request.query_params.get("wccId")):
             qs = qs.filter(wcc_id=wcc_id)
         if request.query_params.get("filter") == "no_wcc":
-            qs = qs.filter(wcc_id__isnull=True)
+            qs = qs.filter(wcc_id__isnull=True, pfi_id__isnull=True)
         data = _serialize(qs[:1000])
         if request.query_params.get("filter") == "no_invoice":
             data = [d for d in data if not d["invoices"]]
@@ -113,6 +140,9 @@ def service_entries(request):
     se = ServiceEntry(se_number=number)
     _apply(se, b)
     se.save()
+    from api.lib import reconcile
+
+    reconcile.log(se.id, "RECORDED", "SE recorded" + (f" against WCC {se.wcc_id}" if se.wcc_id else ""), request.user)
     return Response(_serialize([se])[0], status=201)
 
 
@@ -132,10 +162,21 @@ def service_entry_item(request, se_id):
     number = se_lib.norm(b["seNumber"])
     if number != se.se_number and ServiceEntry.objects.filter(se_number=number).exists():
         raise ApiError(f"SE {number} already exists.", 400)
+    from api.lib import reconcile
+
     with transaction.atomic():
+        _guard_link(se, b)
+        changes = _changes(se, b)
+        old_number, old_wcc = se.se_number, se.wcc_id
         se_lib.rename(se, number)  # also updates invoices and WCC lines that carry the old number
         _apply(se, b)
         se.save()
+        if number != old_number:
+            changes.append(f"number: {old_number} to {number}")
+        if (old_wcc or None) != (se.wcc_id or None):
+            changes.append(f"WCC link: {old_wcc or '-'} to {se.wcc_id or '-'}")
+        if changes:
+            reconcile.log(se.id, "AMENDED", "; ".join(changes), request.user)
     return Response(_serialize([se])[0])
 
 
@@ -148,7 +189,7 @@ def sync(request):
 @api_view(["GET"])
 def needs_linking(request):
     """What the automatic linking could not settle, for a person to fix."""
-    ses = _serialize(ServiceEntry.objects.filter(wcc_id__isnull=True).order_by("se_number")[:500])
+    ses = _serialize(ServiceEntry.objects.filter(wcc_id__isnull=True, pfi_id__isnull=True).order_by("se_number")[:500])
     with_se = set(ServiceEntry.objects.exclude(wcc_id__isnull=True).values_list("wcc_id", flat=True))
     clients = dict(Client.objects.values_list("id", "name"))
     wccs = [
@@ -222,11 +263,11 @@ def wcc_service_entries(request, wcc_id):
     apps = list(WccExcessApplication.objects.filter(Q(from_wcc_id=w.id) | Q(to_wcc_id=w.id)).order_by("-id"))
     wccs = {x.id: x for x in Wcc.objects.filter(id__in={a.from_wcc_id for a in apps} | {a.to_wcc_id for a in apps})}
     return Response({
-        "summary": se_lib.wcc_summary(w, ses),
+        "summary": se_lib.wcc_summary(w),
         "serviceEntries": _serialize(ses),
         "excessUsed": [_app_json(a, wccs) for a in apps if a.from_wcc_id == w.id],
         "excessReceived": [_app_json(a, wccs) for a in apps if a.to_wcc_id == w.id],
-        "reconcile": reconcile.wcc_view(w),
+        "reconcile": reconcile.view(reconcile.Doc("WCC", w)),
     })
 
 

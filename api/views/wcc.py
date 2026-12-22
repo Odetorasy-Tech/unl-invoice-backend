@@ -113,18 +113,14 @@ def wccs(request):
         if client_id:
             qs = qs.filter(client_id=client_id)
         items = list(qs)
-        # coverage by SEs (reconciliation); once covered, whether its invoices are out / paid
+        # reconciliation status from the invoiced value of its SEs
         cover = reconcile.statuses(items)
-        billing = se_lib.wcc_statuses(items)
-        labels = {**reconcile.STATUS_LABELS, "INVOICED": "Invoiced", "PAID": "Paid"}
         data = []
         for w in items:
             r = wcc_row(w)
-            st = cover.get(w.id, "NO_SE")
-            if st == "COVERED" and billing.get(w.id) in ("INVOICED", "PAID"):
-                st = billing[w.id]
+            st = cover.get(w.id, "RAISED_SENT")
             r["seStatus"] = st
-            r["seStatusLabel"] = labels[st]
+            r["seStatusLabel"] = reconcile.STATUS_LABELS[st]
             data.append(r)
         if request.query_params.get("seStatus"):
             data = [r for r in data if r["seStatus"] == request.query_params["seStatus"]]
@@ -154,12 +150,13 @@ def wccs(request):
             se = ServiceEntry.objects.select_for_update().filter(id=from_se_id).first()
             if not se:
                 raise ApiError("That SE no longer exists. Refresh the page.", 404)
-            if se.wcc_id:
-                raise ApiError(f"SE {se.se_number} already has a WCC. Use that one instead of creating another.", 400)
+            if se.wcc_id or se.pfi_id:
+                raise ApiError(f"SE {se.se_number} is already linked to the WCC or PFI it was issued against.", 400)
         w.save(force_insert=True)
         if se is not None:
             se.wcc_id, se.client_id = w.id, se.client_id or w.client_id
             se.save(update_fields=["wcc_id", "client_id"])
+            reconcile.log(se.id, "LINKED", f"Issued against WCC {w.wcc_number or w.id} (WCC created from the SE)", request.user)
         WccLineItem.objects.bulk_create([_line(i, w.id) for i in items])
     return Response(wcc_row(w), status=201)
 

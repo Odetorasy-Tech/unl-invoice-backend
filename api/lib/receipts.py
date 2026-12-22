@@ -258,6 +258,10 @@ def knock_off(receipt: Receipt, rows, mode, pa_number=""):
         receipt.items = [{"type": p["type"], "id": p["obj"].id} for p in plan]
         receipt.updated_at = timezone.now()
         receipt.save()
+        from api.lib import payment_advices
+
+        payment_advices.link_receipt(receipt, receipt.payment_advice_number,
+                                     [(p["type"], p["obj"], p["net"]) for p in plan])
     return {"paid": sum(1 for p in plan if p["obj"].paid), "partPaid": sum(1 for p in plan if not p["obj"].paid)}
 
 

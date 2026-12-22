@@ -1,20 +1,35 @@
 """
-WCC <-> SE reconciliation.
+WCC / Pro Forma Invoice (PFI) <-> SE reconciliation.
 
-Every SE belongs to (at most) one WCC, its own. Covering is recorded
-explicitly, one SeCoverage row per "this much of SE x covers this much of WCC y":
+Documents
+  A WCC or a PFI ("doc"). What it needs per currency is its original value:
+  a WCC's currency split (wcc_currency.allocation), a PFI's value when it was raised
+  (invoices.pfi_value, kept after conversion; all parts of a split PFI added up).
 
-- DIRECT: an SE covers part or all of its own WCC.
-- EXCESS: only what an SE has left once its own WCC is fully covered. It can
-  cover another WCC, which is then paid on arrival (no invoice expected).
-- One currency can cover the other at the WCC's exchange rate (naira per
-  dollar): the WCC's saved rate, else its location's current rate.
-- A WCC is never covered beyond what it needs, and an SE is never used beyond
-  its amount. Reversing keeps the row, so the history stays.
+Own SEs (automatic)
+  Every SE is issued against one doc (service_entries.wcc_id or .pfi_id) and keeps that
+  link for good. Only INVOICED SE value counts: what the SE's invoices billed before VAT.
+  The doc's invoiced SEs fill it in SE order (SE date, then when recorded). Each SE gets:
+    allocated  the part that covers its own doc
+    excess     the rest (the SE that goes past the doc's value, and every SE after it)
+  A fully covered doc still takes more SEs: they are all excess.
+  One currency fills the other (dual docs) at the doc's exchange rate (WCC only).
+  Differences of up to 1 (dollar or naira) count as exact.
 
-What a WCC needs in each currency comes from its currency split
-(wcc_currency.allocation).
+Excess (by hand)
+  Available excess of an SE = its excess - what is already used (active EXCESS rows).
+  It can cover another doc of the SAME kind only: WCC excess -> WCC, PFI excess -> PFI.
+  Each use is a SeCoverage row naming the source SE (so its own doc too) and the receiving
+  doc. Reversing keeps the row. Excess is never used twice (rows are checked under a lock).
+
+Statuses
+  RAISED_SENT   no invoiced SE and nothing received yet
+  PARTIAL_SE    some cover, but less than the doc's value
+  FULLY_COVERED own invoiced SEs (plus excess received) equal the value
+  EXCESS        own invoiced SEs are more than the value
+  COVERED_BY_EXCESS  covered only by other SEs' excess (paid on arrival, no invoice)
 """
+from collections import defaultdict
 from decimal import ROUND_HALF_UP, Decimal
 
 from django.db import transaction
@@ -23,95 +38,49 @@ from django.utils import timezone
 from api.lib import service_entries as se_lib
 from api.lib import wcc_currency
 from api.lib.errors import ApiError
-from api.models import Location, SeCoverage, ServiceEntry, Wcc, WccExcessApplication
+from api.models import (
+    Invoice,
+    Location,
+    SeChange,
+    SeCoverage,
+    ServiceEntry,
+    Wcc,
+    WccExcessApplication,
+)
 
 ZERO = Decimal(0)
 CENT = Decimal("0.01")
+TOLERANCE = Decimal(1)  # up to 1 dollar / naira off still counts as exact
 CURRENCIES = ("USD", "NGN")
+KINDS = ("WCC", "PFI")
+
+STATUS_LABELS = {
+    "RAISED_SENT": "Raised and sent",
+    "PARTIAL_SE": "Partial SE",
+    "FULLY_COVERED": "Fully covered",
+    "EXCESS": "Excess",
+    "COVERED_BY_EXCESS": "Covered by excess (no invoice)",
+}
 
 
 def _q(v) -> Decimal:
-    return Decimal(str(v)).quantize(CENT, ROUND_HALF_UP)
+    return Decimal(str(v or 0)).quantize(CENT, ROUND_HALF_UP)
+
+
+def _zero():
+    return {c: ZERO for c in CURRENCIES}
 
 
 def active(**filters):
     return SeCoverage.objects.filter(reversed_at__isnull=True, **filters)
 
 
-# ---------------------------------------------------------------- balances
+def log(se_id, action, detail="", user=None):
+    SeChange.objects.create(se_id=se_id, action=action, detail=detail[:2000],
+                            user_id=str(getattr(user, "id", "") or ""))
 
 
-def se_amounts(se) -> dict:
-    """The SE's value per currency: its own amount, else what its invoices billed before VAT."""
-    invs = se_lib.invoices_by_se([se.se_number]).get(se.se_number, [])
-    eff = se_lib.effective_amounts(se, invs)
-    return {c: eff[c] or ZERO for c in CURRENCIES}
-
-
-def se_balance(se, rows=None) -> dict:
-    """{currency: {amount, used, left}} for one SE."""
-    rows = rows if rows is not None else list(active(se_id=se.id))
-    amounts = se_amounts(se)
-    out = {}
-    for c in CURRENCIES:
-        used = sum((r.se_amount for r in rows if r.se_currency == c), ZERO)
-        out[c] = {"amount": amounts[c], "used": used, "left": max(amounts[c] - used, ZERO)}
-    return out
-
-
-def wcc_balance(w, rows=None, legacy_rows=None) -> dict:
-    """{currency: {needed, covered, direct, excess, legacy, outstanding}} for one WCC."""
-    rows = rows if rows is not None else list(active(wcc_id=w.id))
-    needed = wcc_currency.allocation(w)
-    if legacy_rows is None:  # excess applied WCC-to-WCC before SE covers existed
-        legacy_rows = list(WccExcessApplication.objects.filter(to_wcc_id=w.id))
-    out = {}
-    for c in CURRENCIES:
-        direct = sum((r.wcc_amount for r in rows if r.wcc_currency == c and r.kind == "DIRECT"), ZERO)
-        excess = sum((r.wcc_amount for r in rows if r.wcc_currency == c and r.kind == "EXCESS"), ZERO)
-        legacy = sum((a.amount for a in legacy_rows if a.currency == c), ZERO)
-        covered = direct + excess + legacy
-        out[c] = {"needed": needed[c], "covered": covered, "direct": direct, "excess": excess, "legacy": legacy,
-                  "outstanding": max(needed[c] - covered, ZERO)}
-    return out
-
-
-def fully_covered(bal) -> bool:
-    return all(bal[c]["outstanding"] <= CENT for c in CURRENCIES)
-
-
-def status(w, bal=None, has_se=None) -> str:
-    """NO_SE | SE_UNRECONCILED | PARTLY_COVERED | COVERED | COVERED_BY_EXCESS"""
-    bal = bal or wcc_balance(w)
-    has_se = has_se if has_se is not None else ServiceEntry.objects.filter(wcc_id=w.id).exists()
-    covered_any = any(bal[c]["covered"] > 0 for c in CURRENCIES)
-    if not covered_any:
-        return "SE_UNRECONCILED" if has_se else "NO_SE"
-    if not fully_covered(bal):
-        return "PARTLY_COVERED"
-    if all(bal[c]["direct"] == 0 for c in CURRENCIES):
-        return "COVERED_BY_EXCESS"  # paid on arrival: no invoice expected
-    return "COVERED"
-
-
-STATUS_LABELS = {
-    "NO_SE": "No SE yet",
-    "SE_UNRECONCILED": "SE not reconciled",
-    "PARTLY_COVERED": "Partly covered",
-    "COVERED": "Covered",
-    "COVERED_BY_EXCESS": "Covered by excess (no invoice)",
-}
-
-
-def rate_for(w, locations=None) -> Decimal | None:
-    """Naira per dollar for a WCC: its saved rate, else its location's current rate."""
-    if w.fx_rate:
-        return Decimal(w.fx_rate)
-    if locations is not None:
-        loc = locations.get(w.location_id)
-    else:
-        loc = Location.objects.filter(id=w.location_id).first() if w.location_id else None
-    return Decimal(loc.exchange_rate) if loc and loc.exchange_rate else None
+# ---------------------------------------------------------------- pure maths (tested without a database)
 
 
 def convert(amount, from_cur, to_cur, rate) -> Decimal:
@@ -119,150 +88,142 @@ def convert(amount, from_cur, to_cur, rate) -> Decimal:
     if from_cur == to_cur:
         return _q(amount)
     if not rate:
-        raise ApiError("This WCC has no exchange rate (set one on its location), so one currency can't cover the other.", 400)
-    return _q(amount * rate if (from_cur, to_cur) == ("USD", "NGN") else amount / rate)
+        raise ApiError("No exchange rate (set one on the WCC's location), so one currency can't cover the other.", 400)
+    return _q(amount * Decimal(rate) if (from_cur, to_cur) == ("USD", "NGN") else amount / Decimal(rate))
 
 
-# ---------------------------------------------------------------- cover / reverse
-
-
-def cover(se, w, *, se_currency, wcc_currency_, amount, note="", user=None) -> SeCoverage:
+def allocate(needed: dict, ses: list, rate=None) -> dict:
     """
-    Uses `amount` of the SE (in se_currency) to cover the WCC in wcc_currency_.
-    DIRECT when the WCC is the SE's own; else EXCESS (only once the SE's own WCC is fully covered).
+    needed: {cur: Decimal}; ses: [(se_id, {cur: invoiced Decimal})] in SE order.
+    Returns {"perSe": {se_id: {"allocated": {cur}, "excess": {cur}}}, "covered": {cur}, "left": {cur}}.
+    The SE that goes past the value carries the excess, and every SE after it.
     """
-    if se_currency not in CURRENCIES or wcc_currency_ not in CURRENCIES:
-        raise ApiError("Currency must be USD or NGN.", 400)
-    amount = _q(amount)
-    if amount <= 0:
-        raise ApiError("Enter an amount above zero.", 400)
-    if not se.wcc_id:
-        raise ApiError(f"SE {se.se_number} is not linked to its WCC yet. Link it (or create its WCC) first.", 400)
-    kind = "DIRECT" if se.wcc_id == w.id else "EXCESS"
-    with transaction.atomic():
-        # lock both sides so two people can't use the same money at once
-        ServiceEntry.objects.select_for_update().filter(id=se.id).first()
-        Wcc.objects.select_for_update().filter(id=w.id).first()
-        if kind == "EXCESS":
-            own = Wcc.objects.filter(id=se.wcc_id).first()
-            if own and not fully_covered(wcc_balance(own)):
-                raise ApiError(
-                    f"SE {se.se_number} has no excess yet: its own WCC {own.wcc_number or own.id} is not fully covered. "
-                    "Cover that first.", 400)
-        sb = se_balance(se)
-        if amount > sb[se_currency]["left"] + CENT:
-            raise ApiError(f"SE {se.se_number} has only {se_currency} {sb[se_currency]['left']:,.2f} left.", 400)
-        if kind == "EXCESS":
-            # excess moved the old way (WCC to WCC) still counts against the WCC's SEs
-            legacy_out = sum((a.amount for a in WccExcessApplication.objects.filter(
-                from_wcc_id=se.wcc_id, currency=se_currency)), ZERO)
-            if legacy_out:
-                pool = sum((se_balance(s)[se_currency]["left"] for s in ServiceEntry.objects.filter(wcc_id=se.wcc_id)), ZERO)
-                free = max(pool - legacy_out, ZERO)
-                if amount > free + CENT:
-                    raise ApiError(f"Only {se_currency} {free:,.2f} of excess is free (some was used earlier on other WCCs).", 400)
-        rate = rate_for(w) if se_currency != wcc_currency_ else None
-        wcc_amount = convert(amount, se_currency, wcc_currency_, rate)
-        wb = wcc_balance(w)
-        outstanding = wb[wcc_currency_]["outstanding"]
-        if outstanding <= 0:
-            raise ApiError(f"WCC {w.wcc_number or w.id} is already fully covered in {wcc_currency_}.", 400)
-        if wcc_amount > outstanding + CENT:
-            raise ApiError(
-                f"That covers {wcc_currency_} {wcc_amount:,.2f}, but WCC {w.wcc_number or w.id} only needs "
-                f"{wcc_currency_} {outstanding:,.2f} more.", 400)
-        return SeCoverage.objects.create(
-            se_id=se.id, wcc_id=w.id, kind=kind, se_currency=se_currency, se_amount=amount,
-            wcc_currency=wcc_currency_, wcc_amount=wcc_amount, fx_rate=rate, note=note or "",
-            created_by_user_id=str(getattr(user, "id", "") or ""),
-        )
-
-
-def reverse(coverage: SeCoverage, user=None, reason=""):
-    if coverage.reversed_at:
-        raise ApiError("Already reversed.", 400)
-    if coverage.kind == "DIRECT":
-        # the SE's excess may already be in use elsewhere: undo those first
-        if active(se_id=coverage.se_id, kind="EXCESS").exists():
-            raise ApiError("This SE's excess is used on other WCCs. Reverse those first.", 400)
-    coverage.reversed_at = timezone.now()
-    coverage.reversed_by_user_id = str(getattr(user, "id", "") or "")
-    coverage.reverse_reason = reason or ""
-    coverage.save(update_fields=["reversed_at", "reversed_by_user_id", "reverse_reason"])
-
-
-def coverage_json(r: SeCoverage, ses=None, wccs=None) -> dict:
-    se = (ses or {}).get(r.se_id) or ServiceEntry.objects.filter(id=r.se_id).first()
-    w = (wccs or {}).get(r.wcc_id) or Wcc.objects.filter(id=r.wcc_id).first()
-    return {
-        "id": r.id, "kind": r.kind, "seId": r.se_id, "seNumber": se.se_number if se else "",
-        "wccId": r.wcc_id, "wccNumber": (w.wcc_number if w else "") or "",
-        "seCurrency": r.se_currency, "seAmount": float(r.se_amount),
-        "wccCurrency": r.wcc_currency, "wccAmount": float(r.wcc_amount),
-        "fxRate": float(r.fx_rate) if r.fx_rate is not None else None, "note": r.note,
-        "createdAt": r.created_at.isoformat(), "reversedAt": r.reversed_at.isoformat() if r.reversed_at else None,
-        "reverseReason": r.reverse_reason,
-    }
-
-
-def _f(d: dict) -> dict:
-    return {k: {kk: float(vv) for kk, vv in v.items()} for k, v in d.items()}
-
-
-def wcc_view(w) -> dict:
-    rows = list(SeCoverage.objects.filter(wcc_id=w.id).order_by("created_at"))
-    live = [r for r in rows if not r.reversed_at]
-    bal = wcc_balance(w, live)
-    own = list(ServiceEntry.objects.filter(wcc_id=w.id).order_by("se_number"))
-    return {
-        "wccId": w.id,
-        "status": status(w, bal, bool(own)),
-        "statusLabel": STATUS_LABELS[status(w, bal, bool(own))],
-        "balance": _f(bal),
-        "fxRate": float(rate_for(w)) if rate_for(w) else None,
-        "ownSes": [{"id": s.id, "seNumber": s.se_number, "balance": _f(se_balance(s))} for s in own],
-        "coverages": [coverage_json(r) for r in reversed(rows)],
-    }
-
-
-def outstanding_totals(client_id=None) -> dict:
-    """Total WCC value still not covered, per currency (and how many WCCs)."""
-    qs = Wcc.objects.all()
-    if client_id:
-        qs = qs.filter(client_id=client_id)
-    wccs = list(qs)
-    ids = [w.id for w in wccs]
-    by, legacy = {}, {}
-    for r in active(wcc_id__in=ids):
-        by.setdefault(r.wcc_id, []).append(r)
-    for a in WccExcessApplication.objects.filter(to_wcc_id__in=ids):
-        legacy.setdefault(a.to_wcc_id, []).append(a)
-    tot = {c: ZERO for c in CURRENCIES}
-    count = 0
-    for w in wccs:
-        b = wcc_balance(w, by.get(w.id, []), legacy.get(w.id, []))
-        if not fully_covered(b):
-            count += 1
+    left = {c: _q(needed.get(c)) for c in CURRENCIES}
+    per = {}
+    for se_id, amounts in ses:
+        alloc, excess = _zero(), _zero()
         for c in CURRENCIES:
-            tot[c] += b[c]["outstanding"]
-    return {"USD": float(tot["USD"]), "NGN": float(tot["NGN"]), "wccs": count}
+            have = _q(amounts.get(c))
+            if have <= 0:
+                continue
+            use = min(have, left[c])
+            alloc[c] += use
+            left[c] -= use
+            have -= use
+            other = "NGN" if c == "USD" else "USD"
+            if have > 0 and left[other] > 0 and rate:  # dual doc: this currency fills the other
+                fill = min(convert(have, c, other, rate), left[other])
+                back = have if fill == convert(have, c, other, rate) else convert(fill, other, c, rate)
+                alloc[c] += back
+                left[other] -= fill
+                have -= back
+            excess[c] += max(have, ZERO)
+        per[se_id] = {"allocated": alloc, "excess": excess}
+    # within 1 of the value counts as exact: nothing left to cover, no excess
+    for c in CURRENCIES:
+        if left[c] <= TOLERANCE:
+            left[c] = ZERO
+    total_excess = {c: sum((p["excess"][c] for p in per.values()), ZERO) for c in CURRENCIES}
+    for c in CURRENCIES:
+        if total_excess[c] <= TOLERANCE:
+            for p in per.values():
+                p["allocated"][c] += p["excess"][c]
+                p["excess"][c] = ZERO
+    covered = {c: _q(needed.get(c)) - left[c] for c in CURRENCIES}
+    return {"perSe": per, "covered": covered, "left": left}
 
 
-def balances(wccs) -> dict:
-    """{wcc id: (balance, status)} for many WCCs in a few queries."""
-    wccs = list(wccs)
-    ids = [w.id for w in wccs]
-    by, legacy = {}, {}
-    for r in active(wcc_id__in=ids):
-        by.setdefault(r.wcc_id, []).append(r)
-    for a in WccExcessApplication.objects.filter(to_wcc_id__in=ids):
-        legacy.setdefault(a.to_wcc_id, []).append(a)
-    with_se = set(ServiceEntry.objects.filter(wcc_id__in=ids).values_list("wcc_id", flat=True))
-    out = {}
-    for w in wccs:
-        b = wcc_balance(w, by.get(w.id, []), legacy.get(w.id, []))
-        out[w.id] = (b, status(w, b, w.id in with_se))
-    return out
+def status_of(needed, own_invoiced_any, own_covered, received, left, excess_total) -> str:
+    if not own_invoiced_any and not any(received[c] > 0 for c in CURRENCIES):
+        return "RAISED_SENT"
+    outstanding = {c: max(_q(needed[c]) - own_covered[c] - received[c], ZERO) for c in CURRENCIES}
+    if any(outstanding[c] > TOLERANCE for c in CURRENCIES):
+        return "PARTIAL_SE"
+    if not own_invoiced_any:
+        return "COVERED_BY_EXCESS"
+    if any(excess_total[c] > TOLERANCE for c in CURRENCIES):
+        return "EXCESS"
+    return "FULLY_COVERED"
+
+
+# ---------------------------------------------------------------- documents
+
+
+class Doc:
+    """A WCC or a PFI, with what it needs per currency."""
+
+    def __init__(self, kind, obj, parts=None, locations=None):
+        self.kind, self.obj = kind, obj
+        self.id = obj.id
+        self.client_id = obj.client_id
+        if kind == "WCC":
+            self.number = obj.wcc_number or f"WCC {obj.id}"
+            self.needed = wcc_currency.allocation(obj)
+            self.rate = rate_for(obj, locations)
+            self.raised = obj.created_at.date().isoformat() if obj.created_at else None
+            self.title = obj.job_description or obj.well_name or ""
+        else:
+            parts = parts or [obj]
+            self.number = obj.invoice_number
+            self.needed = _zero()
+            for p in parts:
+                cur, value = pfi_value(p)
+                self.needed[cur] += value
+            self.rate = None
+            self.raised = obj.invoice_date
+            self.title = getattr(obj, "rig_well_name", "") or getattr(obj, "period", "") or ""
+
+    def brief(self):
+        return {"kind": self.kind, "id": self.id, "number": self.number, "clientId": self.client_id,
+                "title": self.title, "raised": self.raised}
+
+
+def pfi_value(inv):
+    """(currency, value before VAT) of a PFI part: as raised, else as it is now."""
+    if inv.pfi_value is not None:
+        return inv.pfi_currency or inv.split_currency or inv.currency, _q(inv.pfi_value)
+    if inv.is_split and inv.split_amount is not None:
+        return inv.split_currency or inv.currency, _q(inv.split_amount)
+    return inv.currency, _q(Decimal(str(inv.total or 0)) - Decimal(str(inv.vat or 0)))
+
+
+def pfi_parts(inv):
+    if inv.is_split and inv.split_batch_id:
+        return list(Invoice.all_objects.filter(split_batch_id=inv.split_batch_id).order_by("id"))
+    return [inv]
+
+
+def is_pfi(inv) -> bool:
+    return bool(inv.is_proforma or inv.pfi_value is not None)
+
+
+def pfi_leader(inv):
+    """The PFI's id: the first part of a split PFI."""
+    return pfi_parts(inv)[0]
+
+
+def get_doc(kind, doc_id):
+    if kind == "WCC":
+        w = Wcc.objects.filter(id=doc_id).first()
+        if not w:
+            raise ApiError("WCC not found. Refresh the page.", 404)
+        return Doc("WCC", w)
+    if kind == "PFI":
+        inv = Invoice.all_objects.filter(id=doc_id).first()
+        if not inv or not is_pfi(inv):
+            raise ApiError("Pro forma invoice not found. Refresh the page.", 404)
+        lead = pfi_leader(inv)
+        return Doc("PFI", lead, pfi_parts(lead))
+    raise ApiError("Pick WCC or PFI.", 400)
+
+
+def rate_for(w, locations=None) -> Decimal | None:
+    """Naira per dollar for a WCC: its saved rate, else its location's current rate."""
+    if w.fx_rate:
+        return Decimal(w.fx_rate)
+    loc = locations.get(w.location_id) if locations is not None else (
+        Location.objects.filter(id=w.location_id).first() if w.location_id else None)
+    return Decimal(loc.exchange_rate) if loc and loc.exchange_rate else None
 
 
 def locations_for(wccs) -> dict:
@@ -270,6 +231,299 @@ def locations_for(wccs) -> dict:
     return {loc.id: loc for loc in Location.objects.filter(id__in=ids)}
 
 
+def _own_field(kind):
+    return "wcc_id" if kind == "WCC" else "pfi_id"
+
+
+def _target_filter(kind, ids):
+    return {"target_kind": kind, f"{_own_field(kind)}__in": ids}
+
+
+# ---------------------------------------------------------------- SE values
+
+
+def _se_order(se):
+    return (se.se_date.isoformat() if se.se_date else "9999", se.created_at.isoformat() if se.created_at else "", se.id)
+
+
+def invoiced(se, invs) -> dict:
+    """What the SE's invoices billed before VAT, per currency."""
+    out = _zero()
+    for i in invs:
+        out[i["currency"]] += _q(i["beforeVat"])
+    return out
+
+
+# ---------------------------------------------------------------- full computation for many docs at once
+
+
+def compute(docs: list) -> dict:
+    """{(kind, id): view dict} for many docs in a few queries."""
+    out = {}
+    by_kind = defaultdict(list)
+    for d in docs:
+        by_kind[d.kind].append(d)
+    for kind, group in by_kind.items():
+        ids = [d.id for d in group]
+        field = _own_field(kind)
+        ses = list(ServiceEntry.objects.filter(**{f"{field}__in": ids}))
+        invs = se_lib.invoices_by_se([s.se_number for s in ses])
+        own_by_doc = defaultdict(list)
+        for s in ses:
+            own_by_doc[getattr(s, field)].append(s)
+        se_ids = [s.id for s in ses]
+        used_rows = list(active(se_id__in=se_ids, kind="EXCESS"))
+        received_rows = list(active(kind="EXCESS", **_target_filter(kind, ids)))
+        legacy_in, legacy_out = defaultdict(list), defaultdict(list)
+        if kind == "WCC":
+            for a in WccExcessApplication.objects.filter(to_wcc_id__in=ids):
+                legacy_in[a.to_wcc_id].append(a)
+            for a in WccExcessApplication.objects.filter(from_wcc_id__in=ids):
+                legacy_out[a.from_wcc_id].append(a)
+        for d in group:
+            own = sorted(own_by_doc.get(d.id, []), key=_se_order)
+            own_inv = {s.id: invoiced(s, invs.get(s.se_number, [])) for s in own}
+            alloc = allocate(d.needed, [(s.id, own_inv[s.id]) for s in own], d.rate)
+            received = _zero()
+            for r in received_rows:
+                if getattr(r, field) == d.id:
+                    received[r.wcc_currency] += r.wcc_amount
+            for a in legacy_in.get(d.id, []):
+                received[a.currency] += a.amount
+            se_views = []
+            excess_total, used_total = _zero(), _zero()
+            for s in own:
+                p = alloc["perSe"][s.id]
+                used = _zero()
+                uses = [r for r in used_rows if r.se_id == s.id]
+                for r in uses:
+                    used[r.se_currency] += r.se_amount
+                for c in CURRENCIES:
+                    excess_total[c] += p["excess"][c]
+                    used_total[c] += used[c]
+                se_invs = invs.get(s.se_number, [])
+                se_views.append({
+                    "id": s.id, "seNumber": s.se_number,
+                    "received": s.se_date.isoformat() if s.se_date else None,
+                    "recorded": s.created_at.isoformat() if s.created_at else None,
+                    "invoicedOn": min((i["invoiceDate"] for i in se_invs if i.get("invoiceDate")), default=None),
+                    "invoices": [{"documentType": i["documentType"], "id": i["id"], "invoiceNumber": i["invoiceNumber"],
+                                  "currency": i["currency"], "beforeVat": i["beforeVat"]} for i in se_invs],
+                    "value": _f1(se_lib.effective_amounts(s, se_invs)),
+                    "invoicedValue": _f1(own_inv[s.id]),
+                    "allocated": _f1(p["allocated"]),
+                    "excess": _f1(p["excess"]),
+                    "excessUsed": _f1(used),
+                    "excessAvailable": _f1({c: max(p["excess"][c] - used[c], ZERO) for c in CURRENCIES}),
+                })
+            for a in legacy_out.get(d.id, []):  # excess moved WCC-to-WCC before SE-level tracking
+                used_total[a.currency] += a.amount
+            own_covered = alloc["covered"]
+            outstanding = {c: max(_q(d.needed[c]) - own_covered[c] - received[c], ZERO) for c in CURRENCIES}
+            for c in CURRENCIES:
+                if outstanding[c] <= TOLERANCE:
+                    outstanding[c] = ZERO
+            any_invoiced = any(v[c] > 0 for v in own_inv.values() for c in CURRENCIES)
+            st = status_of(d.needed, any_invoiced, own_covered, received, alloc["left"], excess_total)
+            total_value = _zero()
+            for s in own:
+                eff = se_lib.effective_amounts(s, invs.get(s.se_number, []))
+                for c in CURRENCIES:
+                    total_value[c] += _q(eff[c])
+            out[(d.kind, d.id)] = {
+                **d.brief(),
+                "status": st, "statusLabel": STATUS_LABELS[st],
+                "fxRate": float(d.rate) if d.rate else None,
+                "originalValue": _f1(d.needed),
+                "totalSeValue": _f1(total_value),
+                "totalInvoicedSeValue": _f1({c: sum((v[c] for v in own_inv.values()), ZERO) for c in CURRENCIES}),
+                "coveredByOwnSes": _f1(own_covered),
+                "coveredByExcessReceived": _f1(received),
+                "outstanding": _f1(outstanding),
+                "excessGenerated": _f1(excess_total),
+                "excessUtilised": _f1(used_total),
+                "availableExcess": _f1({c: max(excess_total[c] - used_total[c], ZERO) for c in CURRENCIES}),
+                "seCount": len(own),
+                "notInvoiced": sum(1 for s in own if not any(own_inv[s.id][c] for c in CURRENCIES)),
+                "ses": se_views,
+            }
+    return out
+
+
+def _f1(d) -> dict:
+    return {c: float(_q(d.get(c))) for c in CURRENCIES}
+
+
+def view(doc) -> dict:
+    v = compute([doc])[(doc.kind, doc.id)]
+    rows = list(SeCoverage.objects.filter(kind="EXCESS").filter(
+        se_id__in=[s["id"] for s in v["ses"]]).order_by("-created_at"))
+    rows += list(SeCoverage.objects.filter(kind="EXCESS", **{"target_kind": doc.kind, _own_field(doc.kind): doc.id})
+                 .order_by("-created_at"))
+    seen, hist = set(), []
+    for r in sorted(rows, key=lambda r: r.created_at, reverse=True):
+        if r.id not in seen:
+            seen.add(r.id)
+            hist.append(r)
+    v["excessMoves"] = [coverage_json(r) for r in hist]
+    old = list(SeCoverage.objects.filter(kind="DIRECT", **({"wcc_id": doc.id} if doc.kind == "WCC" else {"pfi_id": doc.id})))
+    v["oldManualCovers"] = [coverage_json(r) for r in old]
+    return v
+
+
+# ---------------------------------------------------------------- lists used elsewhere
+
+
+def wcc_docs(wccs):
+    wccs = list(wccs)
+    locs = locations_for(wccs)
+    return [Doc("WCC", w, locations=locs) for w in wccs]
+
+
+def pfi_docs(client_id=None):
+    qs = Invoice.all_objects.filter(is_proforma=True) | Invoice.all_objects.filter(pfi_value__isnull=False)
+    if client_id:
+        qs = qs.filter(client_id=client_id)
+    seen, out = set(), []
+    parts_by_batch = defaultdict(list)
+    invs = list(qs.order_by("id"))
+    for i in invs:
+        if i.is_split and i.split_batch_id:
+            parts_by_batch[i.split_batch_id].append(i)
+    for i in invs:
+        if i.is_split and i.split_batch_id:
+            if i.split_batch_id in seen:
+                continue
+            seen.add(i.split_batch_id)
+            parts = parts_by_batch[i.split_batch_id]
+            out.append(Doc("PFI", parts[0], parts))
+        else:
+            out.append(Doc("PFI", i))
+    return out
+
+
 def statuses(wccs) -> dict:
-    """{wcc id: status} for many WCCs in a few queries."""
-    return {k: v[1] for k, v in balances(wccs).items()}
+    """{wcc id: status} for many WCCs."""
+    return {k[1]: v["status"] for k, v in compute(wcc_docs(wccs)).items()}
+
+
+def outstanding_totals(views) -> dict:
+    tot = _zero()
+    count = 0
+    for v in views:
+        if any(v["outstanding"][c] > 0 for c in CURRENCIES):
+            count += 1
+        for c in CURRENCIES:
+            tot[c] += Decimal(str(v["outstanding"][c]))
+    return {"USD": float(tot["USD"]), "NGN": float(tot["NGN"]), "docs": count}
+
+
+# ---------------------------------------------------------------- using excess
+
+
+def use_excess(se, target: Doc, *, se_currency, target_currency, amount, note="", user=None) -> SeCoverage:
+    """Uses `amount` of the SE's available excess (se_currency) to cover `target` in target_currency."""
+    if se_currency not in CURRENCIES or target_currency not in CURRENCIES:
+        raise ApiError("Currency must be USD or NGN.", 400)
+    amount = _q(amount)
+    if amount <= 0:
+        raise ApiError("Enter an amount above zero.", 400)
+    source_kind = "WCC" if se.wcc_id else "PFI" if se.pfi_id else None
+    if not source_kind:
+        raise ApiError(f"SE {se.se_number} is not linked to the WCC or PFI it was issued against. Link it first.", 400)
+    if source_kind != target.kind:
+        raise ApiError(f"Excess from a {source_kind} can only cover another {source_kind}, not a {target.kind}.", 400)
+    own_id = se.wcc_id if source_kind == "WCC" else se.pfi_id
+    if own_id == target.id:
+        raise ApiError("That is the SE's own document: its SEs count against it by themselves.", 400)
+    with transaction.atomic():
+        ServiceEntry.objects.select_for_update().filter(id=se.id).first()  # one use at a time per SE
+        source = get_doc(source_kind, own_id)
+        sv = compute([source])[(source.kind, source.id)]
+        mine = next(x for x in sv["ses"] if x["id"] == se.id)
+        free = _q(mine["excessAvailable"][se_currency])
+        if amount > free + CENT:
+            raise ApiError(f"SE {se.se_number} has {se_currency} {free:,.2f} of excess available.", 400)
+        rate = target.rate if se_currency != target_currency else None
+        if se_currency != target_currency and not rate:
+            raise ApiError(f"{target.number} has no exchange rate, so {se_currency} can't cover {target_currency}.", 400)
+        target_amount = convert(amount, se_currency, target_currency, rate)
+        tv = compute([target])[(target.kind, target.id)]
+        need = _q(tv["outstanding"][target_currency])
+        if need <= 0:
+            raise ApiError(f"{target.number} is already fully covered in {target_currency}.", 400)
+        if target_amount > need + CENT:
+            raise ApiError(f"That covers {target_currency} {target_amount:,.2f}, but {target.number} only needs "
+                           f"{target_currency} {need:,.2f} more.", 400)
+        row = SeCoverage.objects.create(
+            se_id=se.id, target_kind=target.kind,
+            wcc_id=target.id if target.kind == "WCC" else None, pfi_id=target.id if target.kind == "PFI" else None,
+            kind="EXCESS", se_currency=se_currency, se_amount=amount, wcc_currency=target_currency,
+            wcc_amount=target_amount, fx_rate=rate, note=note or "",
+            created_by_user_id=str(getattr(user, "id", "") or ""),
+        )
+        log(se.id, "EXCESS_USED", f"{se_currency} {amount:,.2f} of excess covered {target.kind} {target.number}"
+            f" ({target_currency} {target_amount:,.2f})", user)
+        return row
+
+
+def reverse(coverage: SeCoverage, user=None, reason=""):
+    if coverage.reversed_at:
+        raise ApiError("Already reversed.", 400)
+    coverage.reversed_at = timezone.now()
+    coverage.reversed_by_user_id = str(getattr(user, "id", "") or "")
+    coverage.reverse_reason = reason or ""
+    coverage.save(update_fields=["reversed_at", "reversed_by_user_id", "reverse_reason"])
+    log(coverage.se_id, "EXCESS_REVERSED", f"{coverage.se_currency} {coverage.se_amount:,.2f} back"
+        + (f": {reason}" if reason else ""), user)
+
+
+def _target_number(r):
+    if r.target_kind == "PFI":
+        inv = Invoice.all_objects.filter(id=r.pfi_id).first()
+        return inv.invoice_number if inv else f"PFI {r.pfi_id}"
+    w = Wcc.objects.filter(id=r.wcc_id).first()
+    return (w.wcc_number if w else "") or f"WCC {r.wcc_id}"
+
+
+def coverage_json(r: SeCoverage) -> dict:
+    se = ServiceEntry.objects.filter(id=r.se_id).first()
+    source = None
+    if se:
+        source = {"kind": "WCC", "id": se.wcc_id} if se.wcc_id else {"kind": "PFI", "id": se.pfi_id} if se.pfi_id else None
+        if source:
+            try:
+                source["number"] = get_doc(source["kind"], source["id"]).number
+            except ApiError:
+                source["number"] = ""
+    return {
+        "id": r.id, "kind": r.kind, "seId": r.se_id, "seNumber": se.se_number if se else "",
+        "source": source,
+        "target": {"kind": r.target_kind, "id": r.wcc_id if r.target_kind == "WCC" else r.pfi_id,
+                   "number": _target_number(r)},
+        "seCurrency": r.se_currency, "seAmount": float(r.se_amount),
+        "targetCurrency": r.wcc_currency, "targetAmount": float(r.wcc_amount),
+        "fxRate": float(r.fx_rate) if r.fx_rate is not None else None, "note": r.note,
+        "createdAt": r.created_at.isoformat(), "reversedAt": r.reversed_at.isoformat() if r.reversed_at else None,
+        "reverseReason": r.reverse_reason,
+    }
+
+
+# ---------------------------------------------------------------- one SE's story
+
+
+def se_story(se) -> dict:
+    """The five questions: issued against what, how much covered it, excess, where used, what is left."""
+    kind = "WCC" if se.wcc_id else "PFI" if se.pfi_id else None
+    out = {"id": se.id, "seNumber": se.se_number, "clientId": se.client_id, "poNumber": se.po_number,
+           "issuedAgainst": None, "position": None}
+    if kind:
+        doc = get_doc(kind, se.wcc_id or se.pfi_id)
+        v = compute([doc])[(doc.kind, doc.id)]
+        out["issuedAgainst"] = {**doc.brief(), "status": v["status"], "statusLabel": v["statusLabel"],
+                                "originalValue": v["originalValue"]}
+        out["position"] = next((x for x in v["ses"] if x["id"] == se.id), None)
+    out["excessUses"] = [coverage_json(r) for r in SeCoverage.objects.filter(se_id=se.id, kind="EXCESS").order_by("-created_at")]
+    out["history"] = [{"action": c.action, "detail": c.detail, "at": c.created_at.isoformat()}
+                      for c in SeChange.objects.filter(se_id=se.id).order_by("-created_at")[:200]]
+    return out

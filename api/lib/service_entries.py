@@ -31,23 +31,33 @@ def norm(number) -> str:
     return (number or "").strip().upper()
 
 
-def ensure(number, *, client_id=None, wcc_id=None, po_number=None):
-    """The SE with this number, created if new. Fills empty links only; never overwrites."""
+def ensure(number, *, client_id=None, wcc_id=None, po_number=None, pfi_id=None):
+    """The SE with this number, created if new. Fills empty links only; never overwrites
+    (an SE keeps the WCC or PFI it was issued against)."""
     n = norm(number)
     if not n:
         return None
     se, created = ServiceEntry.objects.get_or_create(
         se_number=n,
-        defaults={"client_id": client_id, "wcc_id": wcc_id, "po_number": (po_number or "").strip()},
+        defaults={"client_id": client_id, "wcc_id": wcc_id, "pfi_id": None if wcc_id else pfi_id,
+                  "po_number": (po_number or "").strip()},
     )
+    if created:
+        from api.lib import reconcile
+
+        what = f"WCC {wcc_id}" if wcc_id else f"PFI {pfi_id}" if pfi_id else ""
+        reconcile.log(se.id, "RECORDED", "SE recorded" + (f" against {what}" if what else ""))
     if not created:
         changed = []
         if client_id and not se.client_id:
             se.client_id = client_id
             changed.append("client_id")
-        if wcc_id and not se.wcc_id:
+        if wcc_id and not se.wcc_id and not se.pfi_id:
             se.wcc_id = wcc_id
             changed.append("wcc_id")
+        if pfi_id and not se.wcc_id and not se.pfi_id:
+            se.pfi_id = pfi_id
+            changed.append("pfi_id")
         if po_number and not se.po_number:
             se.po_number = po_number.strip()
             changed.append("po_number")
@@ -117,43 +127,17 @@ def effective_amounts(se, invs) -> dict:
 
 
 def wcc_summary(w: Wcc, ses=None) -> dict:
-    """
-    Per currency, from the reconciliation (SE covers):
-      wcc        what the WCC needs (its currency split)
-      se         total of its own SEs
-      covered    covered so far (its own SEs, other SEs' excess, older excess records)
-      coveredIn  of that, covered by other SEs' excess
-      remaining  still to cover
-      excess     its own SEs' money left over, once this WCC is fully covered
-      appliedOut its own SEs' excess already used on other WCCs
-      available  excess still free to use
-    """
+    """Per currency, from the reconciliation (api.lib.reconcile): wcc (value), se (total SE value),
+    covered, coveredIn (by other SEs' excess), remaining, excess (generated), appliedOut (used), available."""
     from api.lib import reconcile
 
-    ses = ses if ses is not None else list(ServiceEntry.objects.filter(wcc_id=w.id))
-    bal = reconcile.wcc_balance(w)
-    done = reconcile.fully_covered(bal)
-    result = {}
-    se_bals = [reconcile.se_balance(s) for s in ses]
-    out_rows = list(reconcile.active(se_id__in=[s.id for s in ses], kind="EXCESS"))
-    legacy_out = list(WccExcessApplication.objects.filter(from_wcc_id=w.id))
-    for c in CURRENCIES:
-        se_sum = sum((b[c]["amount"] for b in se_bals), ZERO)
-        left = sum((b[c]["left"] for b in se_bals), ZERO)
-        applied_out = sum((r.se_amount for r in out_rows if r.se_currency == c), ZERO) + sum(
-            (a.amount for a in legacy_out if a.currency == c), ZERO)
-        excess = (left + applied_out) if done else ZERO
-        result[c] = {
-            "wcc": float(bal[c]["needed"]),
-            "se": float(se_sum),
-            "covered": float(bal[c]["covered"]),
-            "coveredIn": float(bal[c]["excess"] + bal[c]["legacy"]),
-            "remaining": float(bal[c]["outstanding"]),
-            "excess": float(excess),
-            "appliedOut": float(applied_out),
-            "available": float(left if done else ZERO),
-        }
-    return result
+    v = reconcile.view(reconcile.Doc("WCC", w))
+    return {c: {
+        "wcc": v["originalValue"][c], "se": v["totalSeValue"][c], "invoiced": v["totalInvoicedSeValue"][c],
+        "covered": v["coveredByOwnSes"][c] + v["coveredByExcessReceived"][c],
+        "coveredIn": v["coveredByExcessReceived"][c], "remaining": v["outstanding"][c],
+        "excess": v["excessGenerated"][c], "appliedOut": v["excessUtilised"][c], "available": v["availableExcess"][c],
+    } for c in CURRENCIES}
 
 
 # ---------------------------------------------------------------- link existing data

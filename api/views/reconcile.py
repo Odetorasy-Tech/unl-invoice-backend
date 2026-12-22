@@ -1,4 +1,4 @@
-"""WCC <-> SE: manual linking of what the automatic linking missed, and reconciliation (covering)."""
+"""WCC / PFI <-> SE: linking SEs to what they were issued against, the reconciliation view, and using excess."""
 from rest_framework import serializers
 from rest_framework.decorators import api_view
 from rest_framework.response import Response
@@ -6,7 +6,7 @@ from rest_framework.response import Response
 from api.lib import reconcile as rc
 from api.lib.errors import ApiError
 from api.lib.validate import int_param, parse
-from api.models import Client, SeCoverage, ServiceEntry, Wcc
+from api.models import Invoice, SeCoverage, ServiceEntry, Wcc
 
 
 def _se(se_id):
@@ -16,150 +16,156 @@ def _se(se_id):
     return se
 
 
-def _wcc(wcc_id):
-    w = Wcc.objects.filter(id=wcc_id).first()
-    if not w:
-        raise ApiError("WCC not found. Refresh the page.", 404)
-    return w
+def _kind(v):
+    k = str(v or "WCC").upper()
+    if k not in rc.KINDS:
+        raise ApiError("Pick WCC or PFI.", 400)
+    return k
 
 
-def _wcc_brief(w, pair=None, locations=None):
-    bal, st = pair or rc.balances([w])[w.id]
-    rate = rc.rate_for(w, locations)
-    return {"fxRate": float(rate) if rate else None,"id": w.id, "wccNumber": w.wcc_number, "clientId": w.client_id, "poNumber": w.po_number,
-            "wellName": w.well_name, "jobDescription": w.job_description,
-            "createdAt": w.created_at.isoformat() if w.created_at else None,
-            "status": st, "statusLabel": rc.STATUS_LABELS[st], "balance": rc._f(bal)}
+def _summary(v):
+    """A list row: everything but the SE details."""
+    return {k: x for k, x in v.items() if k != "ses"}
 
 
 # ---------------------------------------------------------------- linking
 
 
 class LinkBody(serializers.Serializer):
-    wccId = serializers.IntegerField()
+    kind = serializers.ChoiceField(choices=list(rc.KINDS), required=False, default="WCC")
+    id = serializers.IntegerField(required=False)
+    wccId = serializers.IntegerField(required=False)  # older screens
 
 
 @api_view(["POST"])
 def link(request, se_id):
-    """Links an SE the automatic linking could not match to its WCC."""
+    """Links an SE to the WCC or PFI it was issued against (only while it has no link yet)."""
     se = _se(se_id)
-    w = _wcc(parse(LinkBody, request.data)["wccId"])
-    if se.wcc_id == w.id:
+    b = parse(LinkBody, request.data)
+    kind, doc_id = b["kind"], b.get("id") or b.get("wccId")
+    if not doc_id:
+        raise ApiError("Pick the WCC or PFI.", 400)
+    doc = rc.get_doc(kind, doc_id)
+    current = ("WCC", se.wcc_id) if se.wcc_id else ("PFI", se.pfi_id) if se.pfi_id else None
+    if current == (doc.kind, doc.id):
         return Response({"ok": True})
-    if se.wcc_id and rc.active(se_id=se.id).exists():
-        raise ApiError(f"SE {se.se_number} is already reconciled against WCC {se.wcc_id}. Reverse those covers first.", 400)
-    if se.client_id and w.client_id and se.client_id != w.client_id:
-        raise ApiError("That WCC belongs to another client.", 400)
-    se.wcc_id, se.client_id = w.id, se.client_id or w.client_id
-    se.po_number = se.po_number or (w.po_number or "")
-    se.save(update_fields=["wcc_id", "client_id", "po_number"])
+    if current:
+        raise ApiError(f"SE {se.se_number} was issued against {current[0]} {rc.get_doc(*current).number}. "
+                       "An SE keeps the document it was issued against; use its excess to cover other documents.", 400)
+    if se.client_id and doc.client_id and se.client_id != doc.client_id:
+        raise ApiError("That document belongs to another client.", 400)
+    se.wcc_id = doc.id if doc.kind == "WCC" else None
+    se.pfi_id = doc.id if doc.kind == "PFI" else None
+    se.client_id = se.client_id or doc.client_id
+    se.save(update_fields=["wcc_id", "pfi_id", "client_id"])
+    rc.log(se.id, "LINKED", f"Issued against {doc.kind} {doc.number}", request.user)
     return Response({"ok": True})
 
 
 @api_view(["GET"])
-def wcc_candidates(request, se_id):
-    """WCCs that could be this SE's (same client; same PO first). Before creating a new WCC, reuse one of these."""
+def candidates(request, se_id):
+    """WCCs and PFIs this SE could have been issued against (same client; same PO first)."""
     se = _se(se_id)
-    qs = Wcc.objects.all()
+    wccs = Wcc.objects.all()
     if se.client_id:
-        qs = qs.filter(client_id=se.client_id)
-    wccs = list(qs.order_by("-created_at")[:300])
+        wccs = wccs.filter(client_id=se.client_id)
+    docs = rc.wcc_docs(wccs.order_by("-created_at")[:300]) + rc.pfi_docs(se.client_id)[-200:]
+    views = rc.compute(docs)
     po = (se.po_number or "").strip().upper()
-    pairs = rc.balances(wccs)
-    locs = rc.locations_for(wccs)
-    same_po = [w for w in wccs if po and (w.po_number or "").strip().upper() == po]
-    others = [w for w in wccs if w not in same_po and pairs[w.id][1] not in ("COVERED", "COVERED_BY_EXCESS")]
-    return Response({
-        "samePo": [_wcc_brief(w, pairs[w.id], locs) for w in same_po],
-        "others": [_wcc_brief(w, pairs[w.id], locs) for w in others[:100]],
-    })
+
+    def po_of(d):
+        return (getattr(d.obj, "po_number", "") or "").strip().upper()
+
+    rows = [{**_summary(views[(d.kind, d.id)]), "poNumber": getattr(d.obj, "po_number", "")} for d in docs]
+    same = [r for r, d in zip(rows, docs, strict=True) if po and po_of(d) == po]
+    others = [r for r in rows if r not in same and r["status"] in ("RAISED_SENT", "PARTIAL_SE")]
+    return Response({"samePo": same, "others": others[:150]})
 
 
-# ---------------------------------------------------------------- reconciliation
+# ---------------------------------------------------------------- views
 
 
 @api_view(["GET"])
 def overview(request):
-    """SEs with money left to use, WCCs not covered, and the total outstanding WCC value."""
+    """Documents of one kind (WCC or PFI) with their reconciliation, plus totals."""
+    kind = _kind(request.query_params.get("kind"))
     client_id = int_param(request.query_params.get("clientId"))
-    ses = ServiceEntry.objects.all()
-    if client_id:
-        ses = ses.filter(client_id=client_id)
-    ses = list(ses.order_by("-created_at")[:500])
-    rows = list(rc.active(se_id__in=[s.id for s in ses]))
-    by_se = {}
-    for r in rows:
-        by_se.setdefault(r.se_id, []).append(r)
-    clients = dict(Client.objects.values_list("id", "code"))
-    wcc_numbers = dict(Wcc.objects.filter(id__in=[s.wcc_id for s in ses if s.wcc_id]).values_list("id", "wcc_number"))
-    se_out = []
-    for s in ses:
-        bal = rc.se_balance(s, by_se.get(s.id, []))
-        se_out.append({
-            "id": s.id, "seNumber": s.se_number, "clientId": s.client_id, "clientCode": clients.get(s.client_id, ""),
-            "wccId": s.wcc_id, "wccNumber": wcc_numbers.get(s.wcc_id, "") if s.wcc_id else "",
-            "poNumber": s.po_number, "balance": rc._f(bal),
-            "hasLeft": any(bal[c]["left"] > 0 for c in rc.CURRENCIES),
-        })
-    return Response({"ses": se_out, "outstanding": rc.outstanding_totals(client_id)})
+    if kind == "WCC":
+        qs = Wcc.objects.all()
+        if client_id:
+            qs = qs.filter(client_id=client_id)
+        docs = rc.wcc_docs(qs.order_by("-created_at")[:1000])
+    else:
+        docs = rc.pfi_docs(client_id)[::-1][:1000]
+    computed = rc.compute(docs)
+    views = [computed[(d.kind, d.id)] for d in docs]
+    totals = rc.outstanding_totals(views)
+    excess = {c: sum(v["availableExcess"][c] for v in views) for c in rc.CURRENCIES}
+    return Response({"kind": kind, "docs": [_summary(v) for v in views], "outstanding": totals, "availableExcess": excess})
 
 
 @api_view(["GET"])
-def se_detail(request, se_id):
-    """One SE: what it has left, its own WCC, and the client's WCCs still needing cover."""
-    se = _se(se_id)
-    own = Wcc.objects.filter(id=se.wcc_id).first() if se.wcc_id else None
-    qs = Wcc.objects.all()
-    if se.client_id:
-        qs = qs.filter(client_id=se.client_id)
-    others = [w for w in qs.order_by("created_at") if not own or w.id != own.id]
-    every = others + ([own] if own else [])
-    pairs = rc.balances(every)
-    locs = rc.locations_for(every)
-    open_others = [_wcc_brief(w, pairs[w.id], locs) for w in others
-                   if pairs[w.id][1] not in ("COVERED", "COVERED_BY_EXCESS")]
-    own_brief = _wcc_brief(own, pairs[own.id], locs) if own else None
-    return Response({
-        "se": {"id": se.id, "seNumber": se.se_number, "clientId": se.client_id, "wccId": se.wcc_id,
-               "poNumber": se.po_number, "balance": rc._f(rc.se_balance(se))},
-        "ownWcc": own_brief,
-        "ownCovered": bool(own_brief and own_brief["status"] in ("COVERED", "COVERED_BY_EXCESS")),
-        "otherWccs": open_others[:200],
-        "coverages": [rc.coverage_json(r, ses={se.id: se}) for r in SeCoverage.objects.filter(se_id=se.id).order_by("-created_at")],
-    })
+def doc_detail(request, kind, doc_id):
+    return Response(rc.view(rc.get_doc(_kind(kind), doc_id)))
 
 
 @api_view(["GET"])
 def wcc_detail(request, wcc_id):
-    return Response(rc.wcc_view(_wcc(wcc_id)))
+    return Response(rc.view(rc.get_doc("WCC", wcc_id)))
 
 
-class CoverBody(serializers.Serializer):
+@api_view(["GET"])
+def se_detail(request, se_id):
+    return Response(rc.se_story(_se(se_id)))
+
+
+@api_view(["GET"])
+def se_search(request):
+    """Find an SE by number: what was it issued against, and what happened to it."""
+    q = (request.query_params.get("q") or "").strip().upper()
+    if not q:
+        return Response([])
+    ses = ServiceEntry.objects.filter(se_number__icontains=q).order_by("se_number")[:20]
+    return Response([{"id": s.id, "seNumber": s.se_number, "wccId": s.wcc_id, "pfiId": s.pfi_id} for s in ses])
+
+
+@api_view(["GET"])
+def targets(request, se_id):
+    """Documents this SE's excess may cover: same kind as its own, same client, still needing cover."""
+    se = _se(se_id)
+    kind = "WCC" if se.wcc_id else "PFI" if se.pfi_id else None
+    if not kind:
+        return Response([])
+    own = se.wcc_id or se.pfi_id
+    if kind == "WCC":
+        qs = Wcc.objects.exclude(id=own)
+        if se.client_id:
+            qs = qs.filter(client_id=se.client_id)
+        docs = rc.wcc_docs(qs.order_by("created_at"))
+    else:
+        docs = [d for d in rc.pfi_docs(se.client_id) if d.id != own]
+    views = rc.compute(docs)
+    out = [_summary(views[(d.kind, d.id)]) for d in docs]
+    return Response([v for v in out if any(v["outstanding"][c] > 0 for c in rc.CURRENCIES)])
+
+
+class UseBody(serializers.Serializer):
     seId = serializers.IntegerField()
-    wccId = serializers.IntegerField()
+    targetKind = serializers.ChoiceField(choices=list(rc.KINDS))
+    targetId = serializers.IntegerField()
     seCurrency = serializers.ChoiceField(choices=["USD", "NGN"])
-    wccCurrency = serializers.ChoiceField(choices=["USD", "NGN"])
+    targetCurrency = serializers.ChoiceField(choices=["USD", "NGN"])
     amount = serializers.DecimalField(max_digits=20, decimal_places=2)
     note = serializers.CharField(required=False, allow_blank=True, default="")
 
 
-class CoverManyBody(serializers.Serializer):
-    covers = CoverBody(many=True, allow_empty=False)
-
-
 @api_view(["POST"])
-def cover(request):
-    """Records covers (one or several ticked WCCs). All or nothing."""
-    from django.db import transaction
-
-    body = parse(CoverManyBody, request.data)
-    made = []
-    with transaction.atomic():
-        for c in body["covers"]:
-            made.append(rc.cover(_se(c["seId"]), _wcc(c["wccId"]), se_currency=c["seCurrency"],
-                                 wcc_currency_=c["wccCurrency"], amount=c["amount"], note=c.get("note", ""),
-                                 user=request.user))
-    return Response({"coverages": [rc.coverage_json(r) for r in made]}, status=201)
+def use_excess(request):
+    b = parse(UseBody, request.data)
+    row = rc.use_excess(_se(b["seId"]), rc.get_doc(b["targetKind"], b["targetId"]), se_currency=b["seCurrency"],
+                        target_currency=b["targetCurrency"], amount=b["amount"], note=b.get("note", ""),
+                        user=request.user)
+    return Response(rc.coverage_json(row), status=201)
 
 
 class ReverseBody(serializers.Serializer):
@@ -170,6 +176,26 @@ class ReverseBody(serializers.Serializer):
 def reverse(request, coverage_id):
     r = SeCoverage.objects.filter(id=coverage_id).first()
     if not r:
-        raise ApiError("Cover not found. Refresh the page.", 404)
+        raise ApiError("Not found. Refresh the page.", 404)
     rc.reverse(r, request.user, parse(ReverseBody, request.data).get("reason", ""))
     return Response(rc.coverage_json(r))
+
+
+@api_view(["GET"])
+def pfi_for_invoice(request, invoice_id):
+    """The reconciliation of a pro forma invoice (or the invoice it was converted into)."""
+    inv = Invoice.all_objects.filter(id=invoice_id).first()
+    if not inv or not rc.is_pfi(inv):
+        return Response(None)
+    return Response(rc.view(rc.get_doc("PFI", inv.id)))
+
+
+@api_view(["GET"])
+def document_flow(request, kind, doc_id):
+    """WCC/PFI -> SE -> invoice -> SAP -> sent -> payment advice -> receipt -> paid, around one document."""
+    from api.lib import flow
+
+    k = str(kind).upper()
+    if k not in ("WCC", "PFI", "SE", "INVOICE", "LOCATION_INVOICE"):
+        raise ApiError("Unknown document type.", 400)
+    return Response(flow.flow(k, doc_id))

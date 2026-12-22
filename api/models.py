@@ -337,6 +337,9 @@ class Invoice(Unmanaged):
     # pro forma: no bank details, own numbering (UNL<code>PF...), kept out of SAP/reports/tracking.
     # Column added by migration 0014 (RunSQL).
     is_proforma = models.BooleanField(default=False)
+    # value when raised as a pro forma (before VAT), kept after it is converted: what its SEs must cover
+    pfi_value = models.DecimalField(max_digits=20, decimal_places=2, null=True, blank=True)  # migration 0031
+    pfi_currency = models.CharField(max_length=3, null=True, blank=True)
     # SAP choices (migration 0024): one sales unit for the whole invoice; products per line live in
     # line_items[i]["sapProduct"]; the service-charge line's product here. Empty = automatic.
     sap_sales_unit = models.TextField(null=True, blank=True)
@@ -968,6 +971,8 @@ class ServiceEntry(models.Model):
     se_number = models.CharField(max_length=60, unique=True)  # stored trimmed and upper-case
     client_id = models.IntegerField(null=True, blank=True, db_index=True)
     wcc_id = models.IntegerField(null=True, blank=True, db_index=True)
+    # or the pro forma invoice (PFI) it was issued against: the id of the PFI (first part if split)
+    pfi_id = models.IntegerField(null=True, blank=True, db_index=True)
     po_number = models.TextField(blank=True, default="")
     amount_usd = models.DecimalField(max_digits=20, decimal_places=2, null=True, blank=True)
     amount_ngn = models.DecimalField(max_digits=20, decimal_places=2, null=True, blank=True)
@@ -1111,8 +1116,11 @@ class SeCoverage(models.Model):
 
     id = models.AutoField(primary_key=True)
     se_id = models.IntegerField(db_index=True)
-    wcc_id = models.IntegerField(db_index=True)
-    kind = models.CharField(max_length=10)  # DIRECT | EXCESS
+    # the receiving document: a WCC (wcc_id) or a pro forma invoice (pfi_id); target_kind says which
+    target_kind = models.CharField(max_length=3, default="WCC")  # WCC | PFI
+    wcc_id = models.IntegerField(null=True, blank=True, db_index=True)
+    pfi_id = models.IntegerField(null=True, blank=True, db_index=True)
+    kind = models.CharField(max_length=10)  # EXCESS (DIRECT rows are history from the manual version)
     se_currency = models.CharField(max_length=3)
     se_amount = models.DecimalField(max_digits=20, decimal_places=2)
     wcc_currency = models.CharField(max_length=3)
@@ -1127,3 +1135,60 @@ class SeCoverage(models.Model):
 
     class Meta:
         db_table = "se_coverages"
+
+
+class SeChange(models.Model):
+    """History of an SE: created, linked, amount changed, invoiced... (never overwritten)."""
+
+    id = models.AutoField(primary_key=True)
+    se_id = models.IntegerField(db_index=True)
+    action = models.CharField(max_length=30)
+    detail = models.TextField(blank=True, default="")
+    user_id = models.TextField(blank=True, default="")
+    created_at = models.DateTimeField(default=timezone.now)
+
+    class Meta:
+        db_table = "se_changes"
+
+
+class PaymentAdvice(models.Model):
+    """
+    A client's payment advice, logged in the app. internal_id (PA-2026-0001) is ours, so an
+    advice can be logged before the client's own number (client_advice_number) is known.
+    Items say which documents it pays and how much. A bank receipt knocked off with an
+    advice number is linked here too (receipt_id).
+    """
+
+    id = models.AutoField(primary_key=True)
+    internal_id = models.CharField(max_length=20, unique=True)
+    client_id = models.IntegerField(db_index=True)
+    client_advice_number = models.TextField(blank=True, default="", db_index=True)
+    advice_date = models.DateField(null=True, blank=True)
+    currency = models.CharField(max_length=3)
+    amount = models.DecimalField(max_digits=20, decimal_places=2, default=0)
+    receipt_id = models.IntegerField(null=True, blank=True, db_index=True)
+    notes = models.TextField(blank=True, default="")
+    cancelled_at = models.DateTimeField(null=True, blank=True)
+    created_by_user_id = models.TextField(blank=True, default="")
+    created_at = models.DateTimeField(default=timezone.now)
+    updated_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        db_table = "payment_advices"
+
+
+class PaymentAdviceItem(models.Model):
+    """One document an advice pays: INVOICE | LOCATION_INVOICE | DEBIT_NOTE."""
+
+    id = models.AutoField(primary_key=True)
+    advice_id = models.IntegerField(db_index=True)
+    document_type = models.CharField(max_length=20)
+    document_id = models.IntegerField()
+    gross = models.DecimalField(max_digits=20, decimal_places=2, default=0)
+    wht = models.DecimalField(max_digits=20, decimal_places=2, default=0)
+    ncd = models.DecimalField(max_digits=20, decimal_places=2, default=0)
+    net = models.DecimalField(max_digits=20, decimal_places=2, default=0)
+
+    class Meta:
+        db_table = "payment_advice_items"
+        indexes = [models.Index(fields=["document_type", "document_id"], name="pa_item_doc_idx")]

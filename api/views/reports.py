@@ -248,3 +248,50 @@ def statements_send(request):
 
     body = parse(StatementSendBody, request.data)
     return Response({"results": ageing.send_statements(set(body["clientIds"]), request.user)})
+
+
+# ---------------------------------------------------------------- download reports
+
+
+def _as_at(request):
+    from api.lib.tracking import today
+
+    v = request.query_params.get("asAt")
+    return _date(v, "asAt") if v else today()
+
+
+@api_view(["GET"])
+def trade_receivables_download(request):
+    from api.reports import distribution
+
+    as_at = _as_at(request)
+    client_id = int_param(request.query_params.get("clientId"))
+    client = Client.objects.filter(id=client_id).first() if client_id else None
+    name = f"Trade_receivables_{client.code if client else 'All'}_{as_at:%Y%m%d}.xlsx"
+    return _xlsx(distribution.trade_receivables_xlsx(as_at, client_id), name)
+
+
+@api_view(["GET"])
+def se_report_download(request):
+    from api.lib.tracking import today
+    from api.models import Location
+    from api.reports import distribution
+
+    location_id = int_param(request.query_params.get("locationId"))
+    loc = Location.objects.filter(id=location_id).first() if location_id else None
+    name = f"SE_report_{(loc.name if loc else 'All').replace(' ', '_')}_{today():%Y%m%d}.xlsx"
+    return _xlsx(distribution.se_report_xlsx(location_id, int_param(request.query_params.get("clientId"))), name)
+
+
+@api_view(["GET"])
+def location_report_download(request):
+    from api.models import Location
+    from api.reports import distribution
+
+    location_id = int_param(request.query_params.get("locationId"))
+    loc = Location.objects.filter(id=location_id).first() if location_id else None
+    if not loc:
+        raise ApiError("Pick a location.", 400)
+    as_at = _as_at(request)
+    name = f"Location_{loc.name.replace(' ', '_')}_{as_at:%Y%m%d}.xlsx"
+    return _xlsx(distribution.location_report_xlsx(loc.id, as_at), name)
