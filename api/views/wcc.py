@@ -132,6 +132,7 @@ def wccs(request):
 
     data = dict(request.data)
     from_se_id = data.pop("fromSeId", None)  # creating the missing WCC of an SE
+    rate_override = data.pop("fxRateOverride", None)  # a rate typed for this WCC instead of the location's
     items = [i for i in (data.pop("lineItems", None) or []) if has_line_data(i)]
     if not items:
         raise ApiError("At least one line item with data is required", 400)
@@ -146,7 +147,7 @@ def wccs(request):
     values["wcc_number"] = values.get("wcc_number") or f"WCC-{int(timezone.now().timestamp() * 1000)}"
     values["wcc_type"] = values.get("wcc_type") or "NORMAL"
     w = Wcc(**values, vendor_name=VENDOR_NAME)
-    wcc_currency.apply(w, refresh_rate=True)
+    wcc_currency.apply(w, refresh_rate=True, rate_override=rate_override)
     with transaction.atomic():
         se = None
         if from_se_id:
@@ -177,6 +178,7 @@ def wcc_item(request, wcc_id):
     data = dict(request.data)
     items = data.pop("lineItems", None)
     refresh_rate = bool(data.pop("refreshRate", False))
+    rate_override = data.pop("fxRateOverride", None)
     with transaction.atomic():
         old_location = w.location_id
         for attname, value in _header_values(data).items():
@@ -184,7 +186,7 @@ def wcc_item(request, wcc_id):
         if not w.location_id:
             raise ApiError("Pick the location this WCC is for.", 400)
         # a new location (or a first split) takes that location's current rate
-        wcc_currency.apply(w, refresh_rate=refresh_rate or w.location_id != old_location)
+        wcc_currency.apply(w, refresh_rate=refresh_rate or w.location_id != old_location, rate_override=rate_override)
         w.vendor_name = VENDOR_NAME
         w.updated_at = timezone.now()
         w.save()

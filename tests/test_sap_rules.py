@@ -79,3 +79,16 @@ def test_location_amount_shared_over_line_products():
     out = share([("6001", D("300")), ("6002", D("700"))], D("1000.01"))
     assert out == [("6001", D("300.00")), ("6002", D("700.01"))]
     assert share([("6001", D("5"))], D("99.999")) == [("6001", D("100.00"))]
+
+
+def test_rejected_invoices_are_not_posted():
+    ns = _load()
+    rej = ns["is_rejected"]
+    doc = types.SimpleNamespace
+    assert not rej(doc(rejected_date=None, resubmitted_date=None))
+    assert rej(doc(rejected_date="2026-12-10", resubmitted_date=None))
+    assert rej(doc(rejected_date="2026-12-10", resubmitted_date="2026-12-01"))
+    assert not rej(doc(rejected_date="2026-12-10", resubmitted_date="2026-12-12"))
+    problems = ["x"]
+    ns["_rejected_problem"](doc(rejected_date="2026-12-10", resubmitted_date=None), problems)
+    assert problems[0].startswith("Rejected by the client on 2026-12-10")

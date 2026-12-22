@@ -210,6 +210,21 @@ def invoice_line_amounts(inv: Invoice, shape: str) -> list:
     return amounts
 
 
+def is_rejected(doc) -> bool:
+    """Rejected by the client and not resubmitted since. Such an invoice never goes to SAP."""
+    rejected = (getattr(doc, "rejected_date", None) or "").strip()
+    if not rejected:
+        return False
+    resubmitted = (getattr(doc, "resubmitted_date", None) or "").strip()
+    return not resubmitted or resubmitted[:10] < rejected[:10]
+
+
+def _rejected_problem(doc, problems):
+    if is_rejected(doc):
+        problems.insert(0, f"Rejected by the client on {str(doc.rejected_date)[:10]}: a rejected invoice can't be "
+                           "posted. Fix it and enter the resubmitted date first.")
+
+
 def invoice_defaults(inv: Invoice, cfg) -> dict:
     """What the invoice posts with when nothing is picked on it: the product of each line,
     the service charge (mark-up) product and the sales unit."""
@@ -230,6 +245,7 @@ def _plan_invoice(inv: Invoice, client: Client, cfg, glob: SapSettings, posting_
       no_markup = a service we provide directly (BORR 6067, HELIX 6060)
     """
     problems = []
+    _rejected_problem(inv, problems)
     if cfg is None or not cfg.account_id:
         problems.append(f"No SAP account ID for client {client.code}")
     shape = invoice_shape(inv)
@@ -302,6 +318,7 @@ def _plan_location(
 ) -> Planned:
     """Catering -> catering sales unit (U2000); rig rate -> rig rate sales unit (U1110, drilling)."""
     problems = []
+    _rejected_problem(inv, problems)
     if cfg is None or not cfg.account_id:
         problems.append(f"No SAP account ID for client {client.code}")
     currency = (inv.currency or "USD").upper()

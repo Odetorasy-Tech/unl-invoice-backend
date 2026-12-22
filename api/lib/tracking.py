@@ -89,6 +89,8 @@ def _description(doc_type, obj):
 
 
 def pending_postings(client_id=None, currency=None, status=None):
+    from api.sap.service import is_rejected
+
     rows = [r for r in _rows(client_id, currency) if not r[1].posted]
     uploads = {
         "INVOICE": _uploads("INVOICE", [r[1].id for r in rows if r[0] == "INVOICE"]),
@@ -98,6 +100,8 @@ def pending_postings(client_id=None, currency=None, status=None):
     for doc_type, obj, client, cur, amount in rows:
         up = uploads[doc_type].get(obj.id)
         st = "UPLOADED" if up else "PENDING"
+        if is_rejected(obj):
+            continue  # rejected by the client: not for SAP until resubmitted
         if status and st != status:
             continue
         out.append(

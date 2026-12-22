@@ -46,8 +46,9 @@ def allocation(w) -> dict:
     return {"USD": _d(w.total_usd), "NGN": _d(w.total_ngn)}
 
 
-def apply(w, refresh_rate=False):
-    """Works out and stores alloc_usd / alloc_ngn (and the rate used). Call before saving the WCC."""
+def apply(w, refresh_rate=False, rate_override=None):
+    """Works out and stores alloc_usd / alloc_ngn (and the rate used). Call before saving the WCC.
+    The rate is the location's by default; rate_override (typed on the WCC) replaces it for this WCC."""
     if not w.value_currency:
         return
     if w.value_currency not in ("USD", "NGN"):
@@ -55,7 +56,12 @@ def apply(w, refresh_rate=False):
     pct = _d(w.split_percent) if w.split_enabled else ZERO
     if pct < 0 or pct > HUNDRED:
         raise ApiError("The split must be between 0% and 100%.", 400)
-    if pct and (refresh_rate or not w.fx_rate):
+    override = _d(rate_override)
+    if override < 0:
+        raise ApiError("The exchange rate must be more than 0.", 400)
+    if pct and override:
+        w.fx_rate, w.fx_rate_date = override, date.today()
+    elif pct and (refresh_rate or not w.fx_rate):
         loc = Location.objects.filter(id=w.location_id).first() if w.location_id else None
         if not loc:
             raise ApiError("Pick the WCC's location: its exchange rate is used for the split.", 400)
