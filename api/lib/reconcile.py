@@ -46,6 +46,7 @@ from api.models import (
     ServiceEntry,
     Wcc,
     WccExcessApplication,
+    WccLineItem,
 )
 
 ZERO = Decimal(0)
@@ -149,10 +150,27 @@ def status_of(needed, own_invoiced_any, own_covered, received, left, excess_tota
 # ---------------------------------------------------------------- documents
 
 
+def first_lines(wcc_ids) -> dict:
+    """{wcc id: first line description}: what the screens name a WCC by when it has no description."""
+    out = {}
+    rows = WccLineItem.objects.filter(wcc_id__in=list(wcc_ids)).order_by("wcc_id", "id").values_list("wcc_id", "description")
+    for wid, desc in rows:
+        if wid not in out and (desc or "").strip():
+            out[wid] = desc.strip()
+    return out
+
+
+def wcc_title(w, first_line=None) -> str:
+    desc = (w.job_description or "").strip()
+    if desc:
+        return desc
+    return first_line if first_line is not None else first_lines([w.id]).get(w.id, "")
+
+
 class Doc:
     """A WCC or a PFI, with what it needs per currency."""
 
-    def __init__(self, kind, obj, parts=None, locations=None):
+    def __init__(self, kind, obj, parts=None, locations=None, first_line=None):
         self.kind, self.obj = kind, obj
         self.id = obj.id
         self.client_id = obj.client_id
@@ -161,7 +179,7 @@ class Doc:
             self.needed = wcc_currency.allocation(obj)
             self.rate = rate_for(obj, locations)
             self.raised = obj.created_at.date().isoformat() if obj.created_at else None
-            self.title = obj.job_description or obj.well_name or ""
+            self.title = wcc_title(obj, first_line)
         else:
             parts = parts or [obj]
             self.number = obj.invoice_number
@@ -224,6 +242,19 @@ def rate_for(w, locations=None) -> Decimal | None:
     loc = locations.get(w.location_id) if locations is not None else (
         Location.objects.filter(id=w.location_id).first() if w.location_id else None)
     return Decimal(loc.exchange_rate) if loc and loc.exchange_rate else None
+
+
+def _rate_problem(doc) -> str:
+    """Why a document has no exchange rate, in words."""
+    if doc.kind != "WCC":
+        return f"{doc.number} is a pro forma (no exchange rate)."
+    w = doc.obj
+    if not w.location_id:
+        return f"{doc.number} has no location: pick its location on the WCC (Edit)."
+    loc = Location.objects.filter(id=w.location_id).first()
+    if not loc:
+        return f"{doc.number}'s location no longer exists."
+    return f"{doc.number}'s location {loc.name} has no rate: set it in Settings > Locations."
 
 
 def locations_for(wccs) -> dict:
@@ -377,7 +408,8 @@ def view(doc) -> dict:
 def wcc_docs(wccs):
     wccs = list(wccs)
     locs = locations_for(wccs)
-    return [Doc("WCC", w, locations=locs) for w in wccs]
+    lines = first_lines([w.id for w in wccs if not (w.job_description or "").strip()])
+    return [Doc("WCC", w, locations=locs, first_line=lines.get(w.id, "")) for w in wccs]
 
 
 def pfi_docs(client_id=None):
@@ -444,9 +476,13 @@ def use_excess(se, target: Doc, *, se_currency, target_currency, amount, note=""
         free = _q(mine["excessAvailable"][se_currency])
         if amount > free + CENT:
             raise ApiError(f"SE {se.se_number} has {se_currency} {free:,.2f} of excess available.", 400)
-        rate = target.rate if se_currency != target_currency else None
-        if se_currency != target_currency and not rate:
-            raise ApiError(f"{target.number} has no exchange rate, so {se_currency} can't cover {target_currency}.", 400)
+        rate = None
+        if se_currency != target_currency:
+            # the receiving WCC's rate (its own, else its location's); else the rate of the SE's own WCC
+            rate = target.rate or source.rate
+            if not rate:
+                raise ApiError(f"No exchange rate found, so {se_currency} can't cover {target_currency}. "
+                               f"{_rate_problem(target)} {_rate_problem(source)}", 400)
         target_amount = convert(amount, se_currency, target_currency, rate)
         tv = compute([target])[(target.kind, target.id)]
         need = _q(tv["outstanding"][target_currency])
@@ -478,12 +514,13 @@ def reverse(coverage: SeCoverage, user=None, reason=""):
         + (f": {reason}" if reason else ""), user)
 
 
-def _target_number(r):
+def _target(r):
+    """(number, title) of the receiving document."""
     if r.target_kind == "PFI":
         inv = Invoice.all_objects.filter(id=r.pfi_id).first()
-        return inv.invoice_number if inv else f"PFI {r.pfi_id}"
+        return (inv.invoice_number if inv else f"PFI {r.pfi_id}"), ""
     w = Wcc.objects.filter(id=r.wcc_id).first()
-    return (w.wcc_number if w else "") or f"WCC {r.wcc_id}"
+    return ((w.wcc_number if w else "") or f"WCC {r.wcc_id}"), (wcc_title(w) if w else "")
 
 
 def coverage_json(r: SeCoverage) -> dict:
@@ -493,14 +530,15 @@ def coverage_json(r: SeCoverage) -> dict:
         source = {"kind": "WCC", "id": se.wcc_id} if se.wcc_id else {"kind": "PFI", "id": se.pfi_id} if se.pfi_id else None
         if source:
             try:
-                source["number"] = get_doc(source["kind"], source["id"]).number
+                d = get_doc(source["kind"], source["id"])
+                source["number"], source["title"] = d.number, d.title
             except ApiError:
-                source["number"] = ""
+                source["number"], source["title"] = "", ""
     return {
         "id": r.id, "kind": r.kind, "seId": r.se_id, "seNumber": se.se_number if se else "",
         "source": source,
         "target": {"kind": r.target_kind, "id": r.wcc_id if r.target_kind == "WCC" else r.pfi_id,
-                   "number": _target_number(r)},
+                   "number": _target(r)[0], "title": _target(r)[1]},
         "seCurrency": r.se_currency, "seAmount": float(r.se_amount),
         "targetCurrency": r.wcc_currency, "targetAmount": float(r.wcc_amount),
         "fxRate": float(r.fx_rate) if r.fx_rate is not None else None, "note": r.note,
