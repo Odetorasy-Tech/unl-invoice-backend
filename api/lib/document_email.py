@@ -182,6 +182,9 @@ class Item:
     filename: str
     render: Callable[[], bytes]
     supporting: list = field(default_factory=list)  # (filename, content_type, object_path)
+    # the finished package made in the browser (document + supporting files), if one was sent;
+    # then the server does not draw the PDF itself
+    prebuilt: bytes | None = None
 
 
 @dataclass
@@ -402,13 +405,51 @@ def preview(bundle: Bundle, mode: str) -> dict:
             subject_t + "\n" + body_t, bundle.template_type or bundle.document_type
         ),
         "attachments": [
-            {"filename": i.filename, "supportingDocuments": [s[0] for s in i.supporting]} for i in bundle.items
+            {"documentId": bundle.ids[n] if n < len(bundle.ids) else None, "filename": i.filename,
+             "supportingDocuments": [s[0] for s in i.supporting]}
+            for n, i in enumerate(bundle.items)
         ],
     }
 
 
+def use_prebuilt(bundle: Bundle, attachments) -> Bundle:
+    """
+    Puts the packages the browser made (and uploaded to private storage) on the bundle's items.
+    attachments: [{"documentId", "objectPath"}], one per document of the bundle. Empty: the server
+    draws the PDFs itself (automatic reminders, older screens).
+    """
+    if not attachments:
+        return bundle
+    by_id = {int(a["documentId"]): a["objectPath"] for a in attachments if a.get("objectPath")}
+    for n, item in enumerate(bundle.items):
+        doc_id = bundle.ids[n] if n < len(bundle.ids) else None
+        path = by_id.get(int(doc_id)) if doc_id is not None else None
+        if not path:
+            raise ApiError(f"The PDF of {item.filename} was not made. Close the window and try again.", 400)
+        item.prebuilt = read_prebuilt(path, item.filename)
+    return bundle
+
+
+def read_prebuilt(object_path: str, filename: str) -> bytes:
+    """Reads back a package the browser uploaded (private storage, top-level upload name only)."""
+    path = str(object_path).lstrip("/")
+    if not path or ".." in path or "/" in path or "\\" in path:
+        raise ApiError("Invalid attachment.", 400)
+    try:
+        data = storage.read_bytes(storage.private_key(path))
+    except Exception as exc:  # noqa: BLE001
+        raise ApiError(f"The PDF of {filename} could not be read back. Try again.", 400) from exc
+    if not data or not data[:5].startswith(b"%PDF"):
+        raise ApiError(f"{filename} is not a PDF. Try again.", 400)
+    return data
+
+
 def build_item_package(item: Item):
     """The document PDF with its supporting files appended. Returns (pdf_bytes, warnings)."""
+    if item.prebuilt is not None:
+        from .pdf_optimize import optimize_pdf  # lossless; keeps emails small
+
+        return optimize_pdf(item.prebuilt), []
     files = []
     for filename, content_type, object_path in item.supporting:
         try:
@@ -418,8 +459,9 @@ def build_item_package(item: Item):
     return package.build_package(item.render(), files)
 
 
-def package_for(document_type: str, document_id: int, user=None):
-    """(filename, pdf_bytes) of one invoice's package, the same file the client gets by email."""
+def package_for(document_type: str, document_id: int, user=None, object_path=None):
+    """(filename, pdf_bytes) of one invoice's package, the same file the client gets by email.
+    object_path: the package made in the browser (used instead of drawing it here)."""
     if document_type == "INVOICE":
         bundle = invoice_bundle(int(document_id), user)
     else:
@@ -428,6 +470,8 @@ def package_for(document_type: str, document_id: int, user=None):
             raise ApiError("Location invoice not found", 404)
         bundle = location_batch_bundle(inv.split_batch_id, user)
     item = bundle.items[bundle.ids.index(int(document_id))]
+    if object_path:
+        item.prebuilt = read_prebuilt(object_path, item.filename)
     pdf, _ = build_item_package(item)
     return item.filename, pdf
 

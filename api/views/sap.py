@@ -222,6 +222,8 @@ class PartsBody(serializers.Serializer):
 class DirectBody(BatchBody):
     check = serializers.BooleanField(required=False, default=False)  # SAP checks only, saves nothing
     attachPdf = serializers.BooleanField(required=False, default=True)
+    # the invoice package made in the browser and uploaded; blank = the server draws it
+    pdfObjectPath = serializers.CharField(required=False, allow_blank=True, default="", max_length=500)
     # "Find the cause": check with some parts left out (check only)
     parts = PartsBody(required=False, allow_null=True)
 
@@ -239,6 +241,7 @@ def send_direct(request):
     planned = service.plan(body["items"], _posting_date(body))
     try:
         results = direct.send(planned, check=body["check"], attach=body["attachPdf"], user=request.user,
+                              pdf_object_path=body.get("pdfObjectPath") or None,
                               parts=body.get("parts"))
     except direct.SapError as exc:
         raise ApiError(str(exc), 400)

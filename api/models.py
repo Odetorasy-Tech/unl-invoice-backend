@@ -648,6 +648,8 @@ class EmailApproval(models.Model):
     decided_at = models.DateTimeField(null=True, blank=True)
     sent_log_id = models.IntegerField(null=True, blank=True)
     error = models.TextField(blank=True, default="")
+    # PDFs made in the browser: [{"documentId", "objectPath"}]; empty = the server draws them
+    attachments = models.JSONField(blank=True, default=list)
     created_at = models.DateTimeField(default=timezone.now)
 
     class Meta:

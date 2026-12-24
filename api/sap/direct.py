@@ -293,12 +293,13 @@ def send_order(so: SalesOrder, conn: SapConnection, check: bool = False) -> dict
 MAX_ATTACHMENT_BYTES = 8 * 1024 * 1024
 
 
-def _attach(p, user) -> str:
-    """Adds the invoice PDF package to the order. Returns a warning, or ''."""
+def _attach(p, user, object_path=None) -> str:
+    """Adds the invoice PDF package to the order. Returns a warning, or ''.
+    object_path: the package made in the browser (used instead of drawing it here)."""
     from api.lib import document_email as de
 
     try:
-        filename, pdf = de.package_for(p.document_type, p.document_id, user)
+        filename, pdf = de.package_for(p.document_type, p.document_id, user, object_path)
     except Exception as exc:  # noqa: BLE001
         return f"PDF not attached: {exc}"
     if len(pdf) > MAX_ATTACHMENT_BYTES:
@@ -319,7 +320,8 @@ def _strip(order: SalesOrder, parts: dict):
             it.amount = None
 
 
-def send(planned_list, check: bool = False, attach: bool = False, user=None, parts: dict | None = None) -> list:
+def send(planned_list, check: bool = False, attach: bool = False, user=None, parts: dict | None = None,
+         pdf_object_path: str | None = None) -> list:
     """
     Sends each planned order. Successful ones get the SO number and are marked posted.
     check=True: SAP only checks each order (nothing is saved, nothing is marked).
@@ -341,7 +343,7 @@ def send(planned_list, check: bool = False, attach: bool = False, user=None, par
         if parts is not None:
             _strip(p.order, parts)
             attach = attach and parts.get("attach", True)
-        note = _attach(p, user) if attach else ""
+        note = _attach(p, user, pdf_object_path) if attach else ""
         try:
             r = send_order(p.order, conn, check)
         except SapError as exc:

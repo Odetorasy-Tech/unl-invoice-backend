@@ -222,6 +222,12 @@ class PreviewBody(serializers.Serializer):
     useEffectiveQuantityOnly = serializers.BooleanField(required=False, default=False)
 
 
+class AttachmentBody(serializers.Serializer):
+    """One PDF package the browser made and uploaded (document + its supporting files)."""
+    documentId = serializers.IntegerField()
+    objectPath = serializers.CharField(max_length=500)
+
+
 class SendBody(PreviewBody):
     to = _emails()
     cc = _emails()
@@ -229,6 +235,7 @@ class SendBody(PreviewBody):
     subject = serializers.CharField()
     body = serializers.CharField(allow_blank=True)
     markAsSent = serializers.BooleanField(required=False, default=True)
+    attachments = AttachmentBody(many=True, required=False, default=list)
 
 
 def _handle(request, make_bundle):
@@ -245,7 +252,7 @@ def _handle(request, make_bundle):
         es = EmailSettings.objects.filter(id=1).first()
         if es and es.approval_required and not has_role(request.user, "APPROVER"):
             raise ApiError("Client emails need approval first: use \"Send for approval\"", 403)
-    bundle = make_bundle(body.get("useEffectiveQuantityOnly", False))
+    bundle = de.use_prebuilt(make_bundle(body.get("useEffectiveQuantityOnly", False)), body.get("attachments"))
     return Response(
         de.send(
             bundle,

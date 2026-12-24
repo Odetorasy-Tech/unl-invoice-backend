@@ -23,6 +23,7 @@ from api.lib import document_email as de
 from api.lib.errors import ApiError
 from api.lib.permissions import has_role
 from api.lib.validate import parse
+from api.views.email import AttachmentBody
 from api.models import AppUser, Client, EmailApproval
 from api.reports.common import send_email
 
@@ -149,6 +150,7 @@ class RequestBody(serializers.Serializer):
     markAsSent = serializers.BooleanField(required=False, default=True)
     useEffectiveQuantityOnly = serializers.BooleanField(required=False, default=False)
     note = serializers.CharField(required=False, allow_blank=True, default="")
+    attachments = AttachmentBody(many=True, required=False, default=list)
 
 
 def request_approval(request, document_type, key):
@@ -162,7 +164,8 @@ def request_approval(request, document_type, key):
     to = de.clean_emails(b["to"])
     if not to:
         raise ApiError("Add the client's To address first", 400)
-    bundle = _bundle(document_type, key, request.user, b["useEffectiveQuantityOnly"])
+    attachments = [dict(a) for a in b["attachments"]]
+    bundle = de.use_prebuilt(_bundle(document_type, key, request.user, b["useEffectiveQuantityOnly"]), attachments)
     summary = bundle.values.get("invoiceNumbers") or bundle.values.get("invoiceNumber") or bundle.values.get("wccNumber") or ""
     approval = EmailApproval.objects.create(
         document_type=document_type,
@@ -181,6 +184,7 @@ def request_approval(request, document_type, key):
         mark_as_sent=b["markAsSent"],
         use_effective_quantity_only=b["useEffectiveQuantityOnly"],
         request_note=b["note"].strip(),
+        attachments=attachments,
     )
     link = _app_link(f"/approvals/{approval.id}") if approver else ""
     internal_body, internal_html = _approval_email(approval, bundle.client.name, summary, _name(request.user), link)
@@ -286,6 +290,8 @@ def _send_approved(request, a: EmailApproval, b: dict) -> EmailApproval:
         a.body = b["body"]
     requester = AppUser.objects.filter(id=a.requested_by_user_id).first()
     bundle = _bundle(a.document_type, a.bundle_key, requester, a.use_effective_quantity_only)
+    # the same PDFs the supervisor got with the request
+    de.use_prebuilt(bundle, a.attachments or [])
     a.decided_by_user_id, a.decided_at, a.decision_note = request.user.id, timezone.now(), b["note"].strip()
     try:
         result = de.send(
