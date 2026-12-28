@@ -9,6 +9,7 @@ from rest_framework import serializers
 from rest_framework.decorators import api_view
 from rest_framework.response import Response
 
+from api.lib import business, numbering
 from api.lib import banks, due_dates
 from api.lib import service_entries as se_lib
 from api.lib.calc import D, HUNDRED, calc_invoice_totals, round2
@@ -198,20 +199,22 @@ def invoices(request):
     return Response([serialize_invoice(i) for i in created], status=201)
 
 
+@transaction.atomic  # holds the invoice-number lock until the invoices are saved
 def create_invoices(body, user) -> list:
     """Creates one invoice, or one per split. Used by the form and by bulk upload."""
     if not Client.objects.filter(id=body["clientId"]).exists():
         raise ApiError("Unknown client", 400)
 
     line_items = _line_items(body)
-    t = calc_invoice_totals(line_items, D(body.get("markupPercent", 10)), body["applyVatOnSubtotal"],
-                            body.get("markupAmount"))
+    rate = business.vat_rate()  # the rate today; saved on the invoice so later edits keep it
+    t = calc_invoice_totals(line_items, D(body.get("markupPercent", business.company_profile()["defaultMarkupPercent"])),
+                            body["applyVatOnSubtotal"], body.get("markupAmount"), rate)
     markup = t["markupPercent"]
     prepared = resolve_prepared_by(user, body.get("preparedBy"))
     proforma = bool(body.get("isProforma"))
     core = {
         **_core_fields(body, line_items, markup), **_prepared_fields(prepared),
-        "posted": False, "paid": False, "is_proforma": proforma,
+        "posted": False, "paid": False, "is_proforma": proforma, "vat_rate": rate,
     }
     if body.get("seNumber") and not proforma:
         se_lib.ensure(body["seNumber"], client_id=body["clientId"], po_number=body.get("poNumber"))
@@ -237,6 +240,7 @@ def create_invoices(body, user) -> list:
         batch = str(uuid.uuid4())
         created = []
         with transaction.atomic():
+            numbering.guard([_split_invoice_number(body["invoiceNumber"], i, len(resolved)) for i in range(len(resolved))])
             for i, (s, account) in enumerate(resolved):
                 factor = D(s["percent"]) / HUNDRED
                 created.append(
@@ -262,6 +266,7 @@ def create_invoices(body, user) -> list:
         return created
 
     account = None if proforma else banks.resolve_bank(body["clientId"], body["currency"], body.get("bankAccountId"))
+    numbering.guard([body["invoiceNumber"]])
     inv = Invoice.objects.create(
         **core,
         invoice_number=body["invoiceNumber"],
@@ -342,8 +347,10 @@ def invoice_item(request, invoice_id):
     for i, li in enumerate(line_items):
         if i < len(old) and old[i].get("sapProduct") and (old[i].get("description") or "") == (li.get("description") or ""):
             li["sapProduct"] = old[i]["sapProduct"]
-    t = calc_invoice_totals(line_items, D(body.get("markupPercent", 10)), body["applyVatOnSubtotal"],
-                            body.get("markupAmount"))
+    rate = inv.vat_rate if inv.vat_rate is not None else business.vat_rate()
+    inv.vat_rate = rate
+    t = calc_invoice_totals(line_items, D(body.get("markupPercent", business.company_profile()["defaultMarkupPercent"])),
+                            body["applyVatOnSubtotal"], body.get("markupAmount"), rate)
     markup = t["markupPercent"]
     factor = D(inv.split_percent) / HUNDRED if inv.is_split and inv.split_percent is not None else D(1)
 
@@ -352,6 +359,8 @@ def invoice_item(request, invoice_id):
     if "preparedBy" in body:  # only touched when sent; empty resets to current user
         for k, v in _prepared_fields(resolve_prepared_by(request.user, body.get("preparedBy"))).items():
             setattr(inv, k, v)
+    if body["invoiceNumber"] != inv.invoice_number:
+        numbering.guard([body["invoiceNumber"]], exclude_invoice_id=inv.id)
     inv.invoice_number = body["invoiceNumber"]
     if account and (account.id != inv.bank_account_id or not inv.bank_account_snapshot):
         inv.bank_account_snapshot = banks.snapshot(account)
@@ -405,17 +414,6 @@ def apply_tracking(inv, body, client):
     inv.save()
 
 
-@api_view(["POST"])
-def bulk_payment(request):
-    ids = request.data.get("invoiceIds")
-    advice = request.data.get("paymentAdviceNumber")
-    if not isinstance(ids, list) or not advice:
-        raise ApiError("invoiceIds and paymentAdviceNumber are required", 400)
-    updated = 0
-    for invoice_id in ids:
-        Invoice.objects.filter(id=invoice_id).update(paid=True, payment_advice_number=advice, updated_at=timezone.now())
-        updated += 1
-    return Response({"updated": updated})
 
 
 # ---------------------------------------------------------------- payments
@@ -551,3 +549,13 @@ def find_duplicates(client_id, period, total=None, po="", currency="", exclude=N
             out.append({"id": inv.id, "invoiceNumber": inv.invoice_number, "invoiceDate": inv.invoice_date,
                         "currency": inv.currency, "total": float(inv.total), "reason": " and ".join(reasons)})
     return out[:10]
+
+
+@api_view(["GET"])
+def next_number(request):
+    """?prefix=UNLBORRINV2612&count=1 -> the next free numbers, checked across all invoice tables."""
+    try:
+        count = int(request.query_params.get("count") or 1)
+    except ValueError:
+        raise ApiError("count must be a number", 400)
+    return Response({"numbers": numbering.next_numbers(request.query_params.get("prefix") or "", count)})

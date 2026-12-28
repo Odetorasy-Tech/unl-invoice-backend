@@ -40,7 +40,6 @@ RULES = [
     # money, posting, SAP, jobs
     (WRITE, r"/payments$", "APPROVER"),
     (WRITE, r"/tracking$", "APPROVER"),
-    (WRITE, r"^invoices/bulk-payment$", "APPROVER"),
     (WRITE, r"^tracking/", "APPROVER"),
     (WRITE, r"^sap/(batches|results|direct)", "APPROVER"),
     (WRITE, r"^(reminders|automation|reports)/", "APPROVER"),

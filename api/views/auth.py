@@ -5,12 +5,16 @@ from rest_framework.decorators import api_view, permission_classes
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 
-from api.lib import challenge, sessions, storage, totp
+from api.lib import challenge, sessions, storage, throttle, totp
 from api.lib.errors import ApiError
 from api.lib.passwords import hash_password, needs_rehash, verify_password
 from api.lib.serial import iso
 from api.lib.users import safe_user
 from api.models import AppUser, Session
+
+
+# a real Argon2 hash of a random value: lets unknown emails take as long as real ones (no hint)
+DUMMY_HASH = hash_password("unused-" + __name__)
 
 
 def _user_or_none(**filters):
@@ -39,7 +43,8 @@ def _check_mfa_code(user, code):
 
 def _login_response(request, user, extra=None):
     raw, expires_at = sessions.create_session(user, request)
-    resp = Response({"status": "ok", "user": safe_user(user), "token": raw, **(extra or {})})
+    # the token goes only in the HttpOnly cookie: page scripts can never read it
+    resp = Response({"status": "ok", "user": safe_user(user), **(extra or {})})
     sessions.set_cookie(resp, raw, expires_at)
     return resp
 
@@ -60,9 +65,17 @@ def login(request):
         raise ApiError("Email and password are required", 400)
     email, password = s.validated_data["email"], s.validated_data["password"]
 
+    ip = sessions.client_ip(request)
+    throttle.check("login-email", email)
+    throttle.check("login-ip", ip)
     user = _user_or_none(email=email.lower())
-    if not user or not verify_password(password, user.password_hash):
+    # unknown email: still run a hash check, so the answer takes as long as for a real account
+    ok = verify_password(password, user.password_hash if user else DUMMY_HASH)
+    if not user or not ok:
+        throttle.fail("login-email", email)
+        throttle.fail("login-ip", ip)
         raise ApiError("Invalid email or password", 401)
+    throttle.clear("login-email", email)
 
     # Upgrade old Node scrypt hashes to Argon2 now that we know the password.
     if needs_rehash(user.password_hash):
@@ -92,8 +105,11 @@ def login_mfa(request):
     user = _user_or_none(id=user_id)
     if not user or not user.mfa_enabled or not user.mfa_secret:
         raise ApiError("Invalid login attempt", 401)
+    throttle.check("mfa-user", user.id)
     if not _check_mfa_code(user, s.validated_data["code"]):
+        throttle.fail("mfa-user", user.id)
         raise ApiError("Invalid code", 401)
+    throttle.clear("mfa-user", user.id)
     return _login_response(request, user)
 
 
@@ -138,8 +154,11 @@ def mfa_enable(request):
         raise ApiError("MFA is already enabled. Please log in using your MFA code.", 400)
     if not user.mfa_secret:
         raise ApiError("Call /auth/mfa/setup first", 400)
+    throttle.check("mfa-user", user.id)
     if not totp.verify_code(user.mfa_secret, s.validated_data["code"]):
+        throttle.fail("mfa-user", user.id)
         raise ApiError("Invalid code", 401)
+    throttle.clear("mfa-user", user.id)
 
     plain, hashed = totp.generate_backup_codes()
     _save(user, mfa_enabled=True, mfa_backup_codes=hashed)
@@ -275,7 +294,9 @@ def settings_reset_password(request):
         raise ApiError("User not found", 404)
     if not user.mfa_enabled or not user.mfa_secret:
         raise ApiError("MFA must be enabled before you can use password reset", 400)
+    throttle.check("mfa-user", user.id)
     if not _check_mfa_code(user, s.validated_data["mfaCode"]):
+        throttle.fail("mfa-user", user.id)
         raise ApiError("Invalid MFA code", 401)
     _save(user, password_hash=hash_password(s.validated_data["newPassword"]))
     _invalidate_other_sessions(user.id, request.auth)

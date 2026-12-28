@@ -4,6 +4,7 @@ from rest_framework import serializers
 from rest_framework.decorators import api_view
 from rest_framework.response import Response
 
+from api.lib import business
 from api.lib import banks
 from api.lib.errors import ApiError
 from api.lib.rows import row
@@ -21,6 +22,16 @@ class ClientBody(serializers.Serializer):
     usesRigRateBreakdown = serializers.BooleanField(required=False)
     wccVendorNumber = serializers.CharField(required=False, allow_null=True, allow_blank=True)
     wccAgreementNo = serializers.CharField(required=False, allow_null=True, allow_blank=True)
+    # invoice layout and form defaults (keys in api/lib/business.py CLIENT_DEFAULTS)
+    invoiceProfile = serializers.DictField(required=False)
+
+    def validate_invoiceProfile(self, value):
+        from api.lib.business import CLIENT_DEFAULTS
+
+        unknown = set(value) - set(CLIENT_DEFAULTS)
+        if unknown:
+            raise serializers.ValidationError(f"Unknown invoice settings: {', '.join(sorted(unknown))}")
+        return value
 
     def validate(self, data):
         if data.get("usesCateringBreakdown") is True and data.get("usesWcc") is not True:
@@ -38,11 +49,13 @@ FIELD_MAP = {
     "usesRigRateBreakdown": "uses_rig_rate_breakdown",
     "wccVendorNumber": "wcc_vendor_number",
     "wccAgreementNo": "wcc_agreement_no",
+    "invoiceProfile": "invoice_profile",
 }
 
 
 def serialize(client, defaults=None):
     data = row(client)
+    data["invoiceProfile"] = business.client_profile(client)  # stored values + defaults for missing ones
     data["defaultBankAccounts"] = defaults if defaults is not None else banks.client_defaults(client.id)
     return data
 

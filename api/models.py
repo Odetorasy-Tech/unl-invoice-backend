@@ -71,9 +71,23 @@ class Session(Unmanaged):
     expires_at = models.DateTimeField()
     user_agent = models.CharField(max_length=1000, null=True, blank=True)
     ip_address = models.CharField(max_length=100, null=True, blank=True)
+    # migration 0035: last request; a session unused for SESSION_IDLE_HOURS ends
+    last_seen_at = models.DateTimeField(null=True, blank=True)
 
     class Meta(Unmanaged.Meta):
         db_table = "sessions"
+
+
+class AuthThrottle(models.Model):
+    """One failed login or MFA attempt (api/lib/throttle.py)."""
+
+    id = models.BigAutoField(primary_key=True)
+    key = models.CharField(max_length=200)
+    at = models.DateTimeField()
+
+    class Meta:
+        db_table = "auth_throttle"
+        indexes = [models.Index(fields=["key", "at"], name="auth_throttle_key_at")]
 
 
 # --------------------------------------------------------------------------
@@ -84,6 +98,8 @@ class Session(Unmanaged):
 class CompanySettings(Unmanaged):
     id = models.AutoField(primary_key=True)
     name = models.TextField(default="")
+    # migration 0036: letterhead, TIN, VAT, defaults (api/lib/business.py)
+    profile = models.JSONField(default=dict)
     updated_at = models.DateTimeField(null=True, blank=True)
 
     class Meta(Unmanaged.Meta):
@@ -101,6 +117,8 @@ class Client(Unmanaged):
     uses_rig_rate_breakdown = models.BooleanField(default=False)
     wcc_vendor_number = models.TextField(null=True, blank=True)
     wcc_agreement_no = models.TextField(null=True, blank=True)
+    # migration 0036: invoice layout and form defaults for this client (api/lib/business.py)
+    invoice_profile = models.JSONField(default=dict)
     created_at = models.DateTimeField(default=timezone.now)
     updated_at = models.DateTimeField(null=True, blank=True)
 
@@ -331,6 +349,10 @@ class Invoice(Unmanaged):
     payment_terms_days = models.IntegerField(null=True, blank=True)  # migration 0029; empty = client's default
     posted = models.BooleanField(default=False)
     sap_sales_order_number = models.TextField(null=True, blank=True)
+    # migration 0034: SENDING / UNCERTAIN while a direct SAP send is running or its answer was lost
+    sap_send_state = models.TextField(null=True, blank=True)
+    vat_rate = models.DecimalField(max_digits=7, decimal_places=4, null=True, blank=True)  # migration 0036
+    sap_send_started_at = models.DateTimeField(null=True, blank=True)
     sap_invoice_number = models.TextField(null=True, blank=True)
     paid = models.BooleanField(default=False)
     payment_advice_number = models.TextField(null=True, blank=True)
@@ -408,6 +430,10 @@ class LocationInvoice(Unmanaged):
     payment_advice_number = models.TextField(null=True, blank=True)
     # Added by migration 0001 (ALTER TABLE): SAP references, like general invoices have.
     sap_sales_order_number = models.TextField(null=True, blank=True)
+    # migration 0034: SENDING / UNCERTAIN while a direct SAP send is running or its answer was lost
+    sap_send_state = models.TextField(null=True, blank=True)
+    vat_rate = models.DecimalField(max_digits=7, decimal_places=4, null=True, blank=True)  # migration 0036
+    sap_send_started_at = models.DateTimeField(null=True, blank=True)
     sap_invoice_number = models.TextField(null=True, blank=True)
     # SAP choices (migration 0024). Empty = the location defaults.
     sap_sales_unit = models.TextField(null=True, blank=True)
@@ -1194,3 +1220,26 @@ class PaymentAdviceItem(models.Model):
     class Meta:
         db_table = "payment_advice_items"
         indexes = [models.Index(fields=["document_type", "document_id"], name="pa_item_doc_idx")]
+
+
+class Job(models.Model):
+    """A long request run in the background (api/lib/jobs.py)."""
+
+    id = models.UUIDField(primary_key=True)
+    user_id = models.CharField(max_length=64)
+    method = models.CharField(max_length=10)
+    path = models.CharField(max_length=300)
+    status = models.CharField(max_length=10)  # RUNNING / DONE / FAILED
+    http_status = models.IntegerField(null=True, blank=True)
+    result = models.JSONField(null=True, blank=True)
+    result_path = models.CharField(max_length=400, null=True, blank=True)  # a file answer, in private storage
+    result_filename = models.CharField(max_length=200, null=True, blank=True)
+    error = models.TextField(null=True, blank=True)
+    idempotency_key = models.CharField(max_length=100, null=True, blank=True)
+    created_at = models.DateTimeField()
+    updated_at = models.DateTimeField()
+
+    class Meta:
+        db_table = "jobs"
+        constraints = [models.UniqueConstraint(fields=["user_id", "idempotency_key"], name="jobs_user_key_unique")]
+

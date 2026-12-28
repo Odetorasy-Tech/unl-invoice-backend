@@ -10,17 +10,66 @@ import re
 from .sessions import client_ip
 
 log = logging.getLogger(__name__)
-SECRET_KEYS = re.compile(r"pass|code|secret|token|otp", re.I)
+# Hidden in the log. Only real secrets: "clientCode", "productCode" etc. stay readable.
+SECRET_KEYS = re.compile(r"(password|passwd|secret|token|otp|mfacode|backupcodes?|apikey)$", re.I)
+AUTH_PATH = "/api/auth/"  # here a bare "code" is the 6-digit login code
+
+# Documents whose key fields are recorded as "before -> after" on every change.
+TRACKED = re.compile(r"^/api/(invoices|location-invoices|debit-notes|wccs|clients|bank-accounts|service-entries|payment-advices)/(\d+)$")
+TRACKED_FIELDS = (
+    "invoice_number", "client_id", "currency", "sub_total", "vat", "total", "paid", "posted", "sent_date",
+    "due_date", "payment_terms_days", "sap_sales_order_number", "se_number", "wcc_id", "amount_usd", "amount_ngn",
+    "total_usd", "total_ngn", "value_currency", "status", "code", "name", "account_number", "currency_code",
+)
 MAX_BODY = 8000
 OBJECT_RE = re.compile(r"^/api/([a-z\-]+)(?:/([^/]+))?")
 
 
-def _clean(value):
+def _clean(value, auth=False):
     if isinstance(value, dict):
-        return {k: ("***" if SECRET_KEYS.search(k) else _clean(v)) for k, v in value.items()}
+        return {k: ("***" if SECRET_KEYS.search(k) or (auth and k.lower() == "code") else _clean(v, auth))
+                for k, v in value.items()}
     if isinstance(value, list):
-        return [_clean(v) for v in value[:50]]
+        return [_clean(v, auth) for v in value[:50]]
     return value
+
+
+def _model_for(kind):
+    from api import models as m
+
+    return {
+        "invoices": m.Invoice.all_objects, "location-invoices": m.LocationInvoice.objects,
+        "debit-notes": getattr(m, "DebitNote", None) and m.DebitNote.objects, "wccs": m.Wcc.objects,
+        "clients": m.Client.objects, "bank-accounts": m.BankAccount.objects,
+        "service-entries": m.ServiceEntry.objects, "payment-advices": m.PaymentAdvice.objects,
+    }.get(kind)
+
+
+def _snapshot(path):
+    """Key fields of the document this request changes, or None."""
+    m = TRACKED.match(path)
+    if not m:
+        return None
+    try:
+        manager = _model_for(m.group(1))
+        obj = manager.filter(id=int(m.group(2))).first() if manager is not None else None
+    except Exception:  # noqa: BLE001
+        return None
+    if obj is None:
+        return None
+    return {f: getattr(obj, f) for f in TRACKED_FIELDS if hasattr(obj, f)}
+
+
+def _diff(before, after):
+    if before is None:
+        return None
+    after = after or {}
+    out = {}
+    for k, old in before.items():
+        new = after.get(k)
+        if str(old) != str(new):
+            out[k] = [None if old is None else str(old), None if new is None else str(new)]
+    return out
 
 
 class AuditLogMiddleware:
@@ -38,21 +87,30 @@ class AuditLogMiddleware:
                     body = None
             elif "multipart" in ctype:
                 body = {"files": "uploaded"}
+        before = None
+        if request.method in ("PUT", "PATCH", "DELETE", "POST"):
+            try:
+                before = _snapshot(request.path)
+            except Exception:  # noqa: BLE001
+                before = None
         response = self.get_response(request)
         if request.method in ("POST", "PUT", "PATCH", "DELETE") and request.path.startswith("/api/"):
             try:
-                self._record(request, response, body)
+                changes = _diff(before, _snapshot(request.path)) if before is not None else None
+                self._record(request, response, body, changes)
             except Exception:  # noqa: BLE001 - logging must never break a request
                 log.exception("Could not write audit log")
         return response
 
-    def _record(self, request, response, body):
+    def _record(self, request, response, body, changes=None):
         from api.models import AppUser, AuditLog
 
         user = getattr(request, "user", None)
         user = user if isinstance(user, AppUser) else None
         m = OBJECT_RE.match(request.path)
-        summary = _clean(body)
+        summary = _clean(body, request.path.startswith(AUTH_PATH))
+        if changes:  # "field": [before, after] for the document's key fields
+            summary = {"changes": changes, "request": summary}
         text = json.dumps(summary, default=str) if summary is not None else ""
         if len(text) > MAX_BODY:
             summary = {"truncated": text[:MAX_BODY]}

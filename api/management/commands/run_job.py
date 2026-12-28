@@ -23,4 +23,11 @@ class Command(BaseCommand):
 
     def handle(self, *args, **o):
         result = run(o["job"], force=o["force"])
+        # scheduled runs have no user: record them under the job's name
+        from api.models import AuditLog
+
+        AuditLog.objects.create(
+            user_email=f"system: {o['job']}", method="JOB", path=f"scheduled/{o['job']}", status_code=200,
+            object_type="job", summary=json.loads(json.dumps(result, default=str)) if isinstance(result, dict) else None,
+        )
         self.stdout.write(json.dumps(result, default=str))

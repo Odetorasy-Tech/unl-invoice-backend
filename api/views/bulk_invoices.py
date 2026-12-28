@@ -13,6 +13,7 @@ POST /api/invoices/bulk?dryRun=true  -> checks and shows what would be created
 POST /api/invoices/bulk              -> creates all, or nothing if any row is wrong
 GET  /api/invoices/bulk/template     -> the Excel template
 """
+from django.utils import timezone
 import csv
 import io
 import re
@@ -31,6 +32,7 @@ from rest_framework.parsers import FormParser, MultiPartParser
 from rest_framework.response import Response
 
 from api.lib import banks
+from api.lib import business
 from api.lib.calc import calc_invoice_totals
 from api.lib.errors import ApiError
 from api.lib.validate import parse
@@ -57,7 +59,7 @@ COLUMNS = [
     ("period", "Period", 15, False, "Month of service, e.g. MARCH 2026 (Mar 2026, 03/2026 or a date also work). Blank = invoice date's month"),
     ("description", "Invoice description", 30, False, ""),
     ("currency", "Currency", 10, True, "NGN or USD"),
-    ("markup", "Markup %", 10, False, "Blank = 10. Use 0 for none. Any percentage, e.g. 12.5"),
+    ("markup", "Markup %", 10, False, "Blank = the default in Settings. Use 0 for none. Any percentage, e.g. 12.5"),
     ("markupamt", "Markup amount", 14, False, "A set service charge instead of a %. Leave Markup % blank"),
     ("proforma", "Pro forma", 10, False, "Y = pro forma (PF number, no bank details). Blank = N"),
     ("vatsub", "VAT on subtotal", 14, False, "Y or N. Blank = N"),
@@ -83,7 +85,7 @@ def template(request):
         cell.font = Font(bold=True, color="FFFFFF")
         cell.fill = PatternFill("solid", fgColor="1F3864" if required else "5B7DB1")
         ws.column_dimensions[get_column_letter(i)].width = width
-    example = {"group": 1, "client": "BORR", "date": date.today().isoformat(), "type": "PO", "po": "4500012345",
+    example = {"group": 1, "client": "BORR", "date": timezone.localdate().isoformat(), "type": "PO", "po": "4500012345",
                "rig": "BORR NORVE", "currency": "USD", "markup": 10, "vatsub": "N", "proforma": "N"}
     for line, qty, rate in (("Manpower supply - Technician", 30, 450), ("Manpower supply - Supervisor", 30, 650)):
         row = dict(example, line=line, qty=qty, rate=rate)
@@ -207,13 +209,13 @@ def _splits(value, errors, row):
 # ---------------------------------------------------------------- numbering
 
 
-def _prefix(client_code, year: int, month: int, proforma=False):
-    """Same as the form (lib/invoice-utils.ts buildInvoicePrefix / buildProformaPrefix)."""
-    yy, mm = f"{year % 100:02d}", f"{month:02d}"
-    base = f"UNL{client_code}"
-    if proforma:
-        return f"{base}PF{yy}{mm}"
-    return f"{base}{yy}{mm}" if client_code == "SNEPCO" else f"{base}INV{yy}{mm}"
+def _prefix(client_code, year: int, month: int, proforma=False, client=None):
+    """Same as the form (lib/invoice-utils.ts buildInvoicePrefix): the client's number style setting."""
+    from api.lib import business
+
+    if client is None:
+        client = Client.objects.filter(code=client_code).first()
+    return business.number_prefix(client_code, year, month, proforma, client)
 
 
 def _period_month(period: str):
@@ -292,7 +294,8 @@ def _build(rows):
             errs.append(f"Row {row}: markup amount cannot be negative")
         if markup_amount is not None and head.get("markup"):
             errs.append(f"Row {row}: give Markup % or Markup amount, not both")
-        markup = _num(head["markup"], "markup %", errs, row) if head.get("markup") else (0.0 if markup_amount else 10.0)
+        default_markup = float(business.company_profile()["defaultMarkupPercent"])
+        markup = _num(head["markup"], "markup %", errs, row) if head.get("markup") else (0.0 if markup_amount else default_markup)
         if markup is not None and not 0 <= markup <= 100:
             errs.append(f"Row {row}: markup % must be between 0 and 100")
         proforma = (head.get("proforma") or "N").strip().upper() in ("Y", "YES", "TRUE", "1")
@@ -325,7 +328,7 @@ def _build(rows):
             continue
         year, month = _period_month(given) if given else (d.year, d.month)
         period = f"{MONTHS[month - 1]} {year}"  # always stored like the form: MARCH 2026
-        number = numbers.reserve(_prefix(client.code, year, month, proforma), count)
+        number = numbers.reserve(_prefix(client.code, year, month, proforma, client), count)
 
         body = {
             "invoiceNumber": number,
@@ -364,6 +367,7 @@ def _build(rows):
             Decimal(str(markup)),
             vat_sub,
             Decimal(str(markup_amount)) if markup_amount is not None else None,
+            business.vat_rate(),
         )
         dupes = [] if proforma else find_duplicates(client.id, period, t["total"], po or "", currency)
         warnings += [f"Row {row}: looks like {x['invoiceNumber']} ({x['reason']})" for x in dupes]

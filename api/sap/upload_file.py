@@ -15,6 +15,7 @@ from datetime import date, datetime
 from io import BytesIO
 from pathlib import Path
 from xml.sax.saxutils import escape
+from zoneinfo import ZoneInfo
 
 TEMPLATE = Path(__file__).with_name("so_template.xlsx")
 FIRST_ITEM_ROW = 16
@@ -99,7 +100,7 @@ def _item_rows(xml, items):
 def build_sales_order_file(so: SalesOrder, now: datetime | None = None, sender_id: str | None = None) -> bytes:
     if not so.items:
         raise ValueError("A sales order needs at least one item")
-    now = now or datetime.now()
+    now = now or datetime.now(ZoneInfo("Africa/Lagos")).replace(tzinfo=None)
     last_row = FIRST_ITEM_ROW + len(so.items) - 1
 
     out = BytesIO()

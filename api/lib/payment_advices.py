@@ -7,10 +7,10 @@ pays (gross, WHT, NCD, net). Logging an advice does not move money: payments are
 bank receipt (Receive Payment). When a receipt is knocked off with an advice number, the advice
 is linked to that receipt (and created if it was not logged yet).
 """
-from datetime import date
 from decimal import Decimal
 
 from django.db import transaction
+from django.db import connection
 from django.utils import timezone
 
 from api.lib.errors import ApiError
@@ -26,8 +26,12 @@ def _d(v) -> Decimal:
 
 def next_internal_id(year=None) -> str:
     """PA-<year>-<4 digits>, the next free one (called inside a transaction)."""
-    year = year or date.today().year
+    year = year or timezone.localdate().year
     prefix = f"PA-{year}-"
+    # row locks do nothing when no advice exists yet this year: lock the year's sequence itself
+    if connection.vendor == "postgresql":
+        with connection.cursor() as cur:
+            cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", [f"payment-advice:{year}"])
     last = (PaymentAdvice.objects.select_for_update().filter(internal_id__startswith=prefix)
             .order_by("-internal_id").values_list("internal_id", flat=True).first())
     n = int(last.rsplit("-", 1)[1]) + 1 if last else 1

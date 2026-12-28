@@ -13,12 +13,17 @@ Login: the SAP user saved in Settings -> SAP (a person's own SAP login, or
 the technical user of a communication arrangement). Basic auth over HTTPS.
 """
 import base64
+import os
 import re
+import socket
 import urllib.error
 import urllib.request
 from xml.etree import ElementTree as ET
 from xml.sax.saxutils import escape, quoteattr
 
+from datetime import timedelta
+
+from django.db.models import Q
 from django.utils import timezone
 
 from api.lib import crypto
@@ -27,7 +32,9 @@ from api.models import Invoice, LocationInvoice, SapConnection
 from .upload_file import SalesOrder
 
 PURPOSE = "sap-password"
-TIMEOUT = 22  # under the 26 s Netlify proxy limit (one order per request)
+# The app sends orders as background jobs (api/lib/jobs.py), so the 26 s proxy limit no longer
+# applies. An answer that never comes still blocks a resend (UNCERTAIN), never a duplicate.
+TIMEOUT = int(os.environ.get("SAP_TIMEOUT_SECONDS", "50"))
 SOAP_NS = "http://schemas.xmlsoap.org/soap/envelope/"
 
 # "ITEM TYPE" names in the upload template -> SAP codes (template code list)
@@ -52,6 +59,19 @@ class SapError(Exception):
     pass
 
 
+class SapUncertain(SapError):
+    """SAP's answer was lost (timeout, gateway error, no order number). SAP may have created the order."""
+
+
+# a send that started longer ago than this and never finished is treated as UNCERTAIN, never resent
+STALE_SEND = timedelta(minutes=5)
+UNCERTAIN_HELP = (
+    "SAP may already have this order: the last send got no clear answer ({when}). "
+    "Look in SAP for external reference {ref}. If it is there, type its sales order number "
+    "on this invoice. If it is not, click 'Not in SAP - allow sending again'."
+)
+
+
 # ---------------------------------------------------------------- connection
 
 
@@ -71,7 +91,12 @@ def _request(url, data=None, headers=None, method="GET"):
             return resp.status, resp.read()
     except urllib.error.HTTPError as exc:
         return exc.code, exc.read()
+    except (socket.timeout, TimeoutError) as exc:
+        # the request may have reached SAP: never treat this as "not sent"
+        raise SapUncertain(f"SAP did not answer within {TIMEOUT} s") from exc
     except urllib.error.URLError as exc:
+        if isinstance(exc.reason, (socket.timeout, TimeoutError)):
+            raise SapUncertain(f"SAP did not answer within {TIMEOUT} s") from exc
         raise SapError(f"Can't reach SAP at that address ({exc.reason})")
     except TimeoutError:
         raise SapError("SAP did not answer in time. It may still have created the order: check SAP before sending again")
@@ -287,7 +312,58 @@ def send_order(so: SalesOrder, conn: SapConnection, check: bool = False) -> dict
     headers = {"Content-Type": "text/xml; charset=utf-8", "SOAPAction": f'"{action}"',
                **_auth_header(conn.username, password)}
     status, body = _request(conn.endpoint_url, build_request(so, conn, check), headers, method="POST")
+    if status in (502, 503, 504) and not check:
+        raise SapUncertain(f"SAP's gateway answered HTTP {status}")
     return parse_response(status, body)
+
+
+# ---------------------------------------------------------------- send claim (never two sales orders)
+
+
+def _no_so():
+    return Q(sap_sales_order_number__isnull=True) | Q(sap_sales_order_number="")
+
+
+def claim(model, doc_id) -> bool:
+    """Marks the invoice SENDING. False if it has an SO, or is being sent, or its last send is uncertain."""
+    now = timezone.now()
+    return bool(
+        model.objects.filter(_no_so(), id=doc_id, sap_send_state__isnull=True)
+        .update(sap_send_state="SENDING", sap_send_started_at=now)
+    )
+
+
+def release(model, doc_id, state=None):
+    """state None: free to send again (definite failure). 'UNCERTAIN': blocked until someone checks SAP."""
+    model.objects.filter(id=doc_id).update(
+        sap_send_state=state, sap_send_started_at=timezone.now() if state else None
+    )
+
+
+def blocked_message(model, doc_id, invoice_number) -> str:
+    row = model.objects.filter(id=doc_id).values("sap_send_state", "sap_send_started_at").first() or {}
+    state, started = row.get("sap_send_state"), row.get("sap_send_started_at")
+    if state == "SENDING" and started and timezone.now() - started < STALE_SEND:
+        return "Being sent to SAP right now (another tab or person). Wait a minute, then refresh."
+    when = timezone.localtime(started).strftime("%d %b %Y %H:%M") if started else "time unknown"
+    if state == "SENDING":  # the send never finished: same as uncertain
+        model.objects.filter(id=doc_id, sap_send_state="SENDING").update(sap_send_state="UNCERTAIN")
+    return UNCERTAIN_HELP.format(when=when, ref=invoice_number)
+
+
+def resolve_uncertain(model, doc_id, sales_order_number: str | None):
+    """After someone looked in SAP: the SO number they found, or None = not in SAP (allow sending again)."""
+    obj = model.objects.filter(id=doc_id).first()
+    if not obj:
+        raise SapError("Invoice not found")
+    if sales_order_number:
+        obj.sap_sales_order_number = sales_order_number.strip()
+        obj.posted = True
+    obj.sap_send_state = None
+    obj.sap_send_started_at = None
+    obj.updated_at = timezone.now()
+    obj.save(update_fields=["sap_sales_order_number", "posted", "sap_send_state", "sap_send_started_at", "updated_at"])
+    return obj
 
 
 MAX_ATTACHMENT_BYTES = 8 * 1024 * 1024
@@ -340,19 +416,36 @@ def send(planned_list, check: bool = False, attach: bool = False, user=None, par
         if existing:  # never create a second sales order for the same invoice
             results.append({**base, "status": "SKIPPED", "message": f"Already in SAP as sales order {existing}"})
             continue
+        if not check and not claim(model, p.document_id):
+            results.append({**base, "status": "CHECK_SAP",
+                            "message": blocked_message(model, p.document_id, p.invoice_number)})
+            continue
         if parts is not None:
             _strip(p.order, parts)
             attach = attach and parts.get("attach", True)
         note = _attach(p, user, pdf_object_path) if attach else ""
         try:
             r = send_order(p.order, conn, check)
+        except SapUncertain as exc:
+            if not check:
+                release(model, p.document_id, "UNCERTAIN")
+            results.append({**base, "status": "CHECK_SAP" if not check else "FAILED",
+                            "message": f"{exc}. " + (UNCERTAIN_HELP.format(when="just now", ref=p.invoice_number)
+                                                     if not check else "Try the check again.")})
+            continue
         except SapError as exc:
+            if not check:
+                release(model, p.document_id)
             conn.last_error = str(exc)[:1000]
             conn.save(update_fields=["last_error"])
             results.append({**base, "status": "FAILED", "message": str(exc)})
             if "login failed" in str(exc):
                 break  # don't lock the SAP user with repeated bad logins
             continue
+        except Exception:
+            if not check:  # unknown failure: keep it blocked until someone checks SAP
+                release(model, p.document_id, "UNCERTAIN")
+            raise
         extra = [x for x in (note, *p.warnings) if x]
         if check:
             if r["errors"]:
@@ -360,12 +453,19 @@ def send(planned_list, check: bool = False, attach: bool = False, user=None, par
             else:
                 results.append({**base, "status": "OK", "message": "; ".join([*r["warnings"], *extra])})
             continue
-        if r["errors"] or not r["salesOrderId"]:
-            results.append({**base, "status": "FAILED",
-                            "message": "; ".join(r["errors"]) or "SAP did not return a sales order number"})
+        if r["errors"]:
+            release(model, p.document_id)  # SAP refused it: nothing was created
+            results.append({**base, "status": "FAILED", "message": "; ".join(r["errors"])})
+            continue
+        if not r["salesOrderId"]:
+            release(model, p.document_id, "UNCERTAIN")  # no error and no number: SAP may have saved it
+            results.append({**base, "status": "CHECK_SAP",
+                            "message": "SAP did not return a sales order number. "
+                                       + UNCERTAIN_HELP.format(when="just now", ref=p.invoice_number)})
             continue
         model.objects.filter(id=p.document_id).update(
-            sap_sales_order_number=r["salesOrderId"], posted=True, updated_at=timezone.now()
+            sap_sales_order_number=r["salesOrderId"], posted=True, updated_at=timezone.now(),
+            sap_send_state=None, sap_send_started_at=None,
         )
         results.append({**base, "status": "POSTED", "salesOrderId": r["salesOrderId"],
                         "message": "; ".join([*r["warnings"], *extra])})

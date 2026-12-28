@@ -7,7 +7,7 @@ from rest_framework import serializers
 from rest_framework.decorators import api_view
 from rest_framework.response import Response
 
-from api.lib import doc_processing
+from api.lib import doc_processing, storage
 from api.lib.errors import ApiError
 from api.lib.pdf_optimize import NOT_ALLOWED, allowed
 from api.lib.rows import row
@@ -36,6 +36,7 @@ def make_views(model, parent_field):
         body = parse(DocumentBody, request.data)
         if not allowed(body["filename"], body["contentType"]):
             raise ApiError(NOT_ALLOWED, 400)
+        storage.check_upload(body["objectPath"])
         current = model.objects.filter(**{parent_field: parent_id}).aggregate(m=Max("sort_order"))["m"]
         doc = model.objects.create(
             **{parent_field: parent_id},

@@ -19,7 +19,6 @@ from api.models import (
     LocationInvoice,
     ServiceEntry,
     Wcc,
-    WccExcessApplication,
     WccLineItem,
 )
 
@@ -223,36 +222,3 @@ STATUS_LABELS = {
 }
 
 
-def wcc_statuses(wccs) -> dict:
-    """{wcc id: status code} for many WCCs in a few queries."""
-    wccs = list(wccs)
-    ids = [w.id for w in wccs]
-    ses_by = defaultdict(list)
-    for se in ServiceEntry.objects.filter(wcc_id__in=ids):
-        ses_by[se.wcc_id].append(se)
-    covered = defaultdict(lambda: {"USD": ZERO, "NGN": ZERO})
-    for a in WccExcessApplication.objects.filter(to_wcc_id__in=ids):
-        covered[a.to_wcc_id][a.currency] += a.amount
-    invoices = invoices_by_se([se.se_number for ses in ses_by.values() for se in ses])
-    out = {}
-    for w in wccs:
-        ses = ses_by.get(w.id, [])
-        if not ses:
-            out[w.id] = "NO_SE"
-            continue
-        remaining = False
-        for c, total in (("USD", _dec(w.total_usd)), ("NGN", _dec(w.total_ngn))):
-            se_sum = sum((_dec(getattr(se, f"amount_{c.lower()}")) for se in ses), ZERO)
-            if total > 0 and total - se_sum - covered[w.id][c] > Decimal("0.005"):
-                remaining = True
-        if remaining:
-            out[w.id] = "PARTLY_SE"
-            continue
-        invs = [i for se in ses for i in invoices.get(se.se_number, [])]
-        if not invs or any(not invoices.get(se.se_number) for se in ses):
-            out[w.id] = "FULLY_SE"
-        elif all(i["paid"] for i in invs):
-            out[w.id] = "PAID"
-        else:
-            out[w.id] = "INVOICED"
-    return out

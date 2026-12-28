@@ -37,35 +37,32 @@ def ensure_space(doc: Doc, y, needed, layout: PageLayout):
     return layout.top_y
 
 
-def _letterhead(doc: Doc):
-    y = 15
+def _office(doc: Doc, office: dict, x, y):
+    """Four address lines, then the email link or a bold extra line (e.g. "RC: ...")."""
     doc.set_font("times", "italic")
-    doc.set_font_size(9)
     doc.set_text_color(0, 0, 0)
-    left = [
-        "Plot 7C Elf Road, Off Mother Cat,",
-        "Trans Amadi Ind. Layout",
-        "Port Harcourt, Rivers State. Nigeria",
-        "Tel: +234(0)8152778561",
-    ]
-    for i, line in enumerate(left):
-        doc.text(line, MARGIN_X, y + i * 4)
-    doc.text("Email: ", MARGIN_X, y + 16)
-    doc.set_text_color(0, 0, 255)
-    doc.text_with_link("info@unitermintl.com", MARGIN_X + 9, y + 16, "mailto:info@unitermintl.com")
-    doc.set_text_color(0, 0, 0)
+    for i, line in enumerate((office.get("lines") or [])[:4]):
+        doc.text(str(line), x, y + i * 4)
+    if office.get("email"):
+        doc.text("Email: ", x, y + 16)
+        doc.set_text_color(0, 0, 255)
+        doc.text_with_link(office["email"], x + 9, y + 16, f"mailto:{office['email']}")
+        doc.set_text_color(0, 0, 0)
+    elif office.get("extra"):
+        doc.set_font("times", "bold")
+        doc.text(str(office["extra"]), x, y + 16)
 
-    right_x = PAGE_WIDTH - MARGIN_X - 40
-    right = [
-        "No. 13A Anifowoshe Street",
-        "Off Adeola Odeku Street,",
-        "Victoria Island (V/I), Lagos",
-        "+234(0)8152778561",
-    ]
-    for i, line in enumerate(right):
-        doc.text(line, right_x, y + i * 4)
-    doc.set_font("times", "bold")
-    doc.text("RC: 504498", right_x, y + 16)
+
+def _letterhead(doc: Doc):
+    from api.lib import business
+
+    y = 15
+    doc.set_font_size(9)
+    offices = business.company_profile()["offices"] or []
+    if offices:
+        _office(doc, offices[0], MARGIN_X, y)
+    if len(offices) > 1:
+        _office(doc, offices[1], PAGE_WIDTH - MARGIN_X - 40, y)
 
     logo_w = 24
     doc.add_image(LOGO_BYTES, PAGE_WIDTH / 2 - logo_w / 2, y - 2, logo_w, logo_w * 0.5)
@@ -82,8 +79,11 @@ def _footer(doc: Doc, layout: PageLayout):
     doc.set_font("times", "bold")
     doc.set_font_size(6)
     doc.set_text_color(0, 0, 0)
-    doc.text("Directors: Dr. Obioha Okoroafor, Engr. Austin Omobhude", MARGIN_X, layout.directors_y)
-    doc.text("UNL-ADMIN-FM-01 Rev.: 4 16-07-2026", PAGE_WIDTH - MARGIN_X, layout.revision_y, "right")
+    from api.lib import business
+
+    p = business.company_profile()
+    doc.text(p["directorsLine"] or "", MARGIN_X, layout.directors_y)
+    doc.text(p["formRevision"] or "", PAGE_WIDTH - MARGIN_X, layout.revision_y, "right")
 
 
 def decorate_pages(doc: Doc, layout: PageLayout = DEFAULT_LAYOUT):

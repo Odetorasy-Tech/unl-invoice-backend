@@ -289,41 +289,6 @@ def wcc_service_entries(request, wcc_id):
     })
 
 
-class ExcessBody(serializers.Serializer):
-    toWccId = serializers.IntegerField()
-    currency = serializers.ChoiceField(choices=["USD", "NGN"])
-    amount = serializers.DecimalField(max_digits=20, decimal_places=2, min_value=Decimal("0.01"))
-    note = serializers.CharField(required=False, allow_blank=True, default="")
-
-
-@api_view(["POST"])
-def apply_excess(request, wcc_id):
-    """Old way of moving excess. New excess is recorded per SE on the Reconcile page."""
-    raise ApiError("Excess is now applied from the Reconcile page: open the SE, tick the WCC to cover, and save.", 400)
-    b = parse(ExcessBody, request.data)
-    with transaction.atomic():
-        w = Wcc.objects.select_for_update().filter(id=wcc_id).first()
-        target = Wcc.objects.filter(id=b["toWccId"]).first()
-        if not w or not target:
-            raise ApiError("We could not find one of the WCCs. It may have been deleted.", 404)
-        if target.id == w.id:
-            raise ApiError("Pick a different WCC to apply the excess to.", 400)
-        if target.client_id != w.client_id:
-            raise ApiError("Excess can only be applied to a WCC of the same client.", 400)
-        available = Decimal(str(se_lib.wcc_summary(w)[b["currency"]]["available"]))
-        if b["amount"] > available:
-            raise ApiError(f"Only {b['currency']} {available:,.2f} of excess is free on this WCC.", 400)
-        a = WccExcessApplication.objects.create(
-            from_wcc_id=w.id, to_wcc_id=target.id, currency=b["currency"], amount=b["amount"],
-            note=b.get("note") or "", created_by_user_id=str(getattr(request.user, "id", "") or ""),
-        )
-    return Response(_app_json(a, {w.id: w, target.id: target}), status=201)
-
-
-@api_view(["DELETE"])
-def excess_item(request, application_id):
-    WccExcessApplication.objects.filter(id=application_id).delete()
-    return Response(status=204)
 
 
 @api_view(["GET"])
@@ -352,3 +317,10 @@ def billing(request):
         "left": float(amount - invoiced) if amount is not None else None,
         "invoices": invoices,
     })
+
+
+@api_view(["DELETE"])
+def excess_item(request, application_id):
+    """Undoes an excess move made the old way (before the Reconcile page). New moves cannot be made here."""
+    WccExcessApplication.objects.filter(id=application_id).delete()
+    return Response(status=204)

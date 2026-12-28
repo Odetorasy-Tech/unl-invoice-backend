@@ -11,7 +11,7 @@ from api.lib import storage
 from api.lib.errors import ApiError
 from api.lib.rows import row
 from api.lib.validate import parse
-from api.models import Client, SapClientConfig, SapUploadBatch
+from api.models import Client, Invoice, LocationInvoice, SapClientConfig, SapUploadBatch
 from api.sap import service
 
 # ---------------------------------------------------------------- settings
@@ -246,6 +246,27 @@ def send_direct(request):
     except direct.SapError as exc:
         raise ApiError(str(exc), 400)
     return Response({"results": results, "posted": sum(r["status"] == "POSTED" for r in results)})
+
+
+class ResolveBody(serializers.Serializer):
+    documentType = serializers.ChoiceField(choices=["INVOICE", "LOCATION_INVOICE"])
+    id = serializers.IntegerField()
+    # the SO number found in SAP; empty = "not in SAP, allow sending again"
+    salesOrderNumber = serializers.CharField(required=False, allow_blank=True, default="", max_length=40)
+
+
+@api_view(["POST"])
+def resolve_uncertain(request):
+    """After an unclear SAP answer: record the SO number found in SAP, or allow sending again."""
+    from api.sap import direct
+
+    b = parse(ResolveBody, request.data)
+    model = Invoice if b["documentType"] == "INVOICE" else LocationInvoice
+    try:
+        obj = direct.resolve_uncertain(model, b["id"], b["salesOrderNumber"].strip() or None)
+    except direct.SapError as exc:
+        raise ApiError(str(exc), 404)
+    return Response({"id": obj.id, "sapSalesOrderNumber": obj.sap_sales_order_number, "sapSendState": None})
 
 
 # ---------------------------------------------------------------- catalog: sales units + products

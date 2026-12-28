@@ -8,6 +8,7 @@ from rest_framework import serializers
 from rest_framework.decorators import api_view
 from rest_framework.response import Response
 
+from api.lib import business, numbering
 from api.lib import banks, due_dates
 from api.lib import service_entries as se_lib
 from api.lib.calc import (
@@ -198,7 +199,8 @@ def compute_invoice(location_id, kind, rate_hours=None, catering_quantities=None
             if bad:
                 continue
             computed = calc_splits(
-                sub_total, [{"bankAccountId": s.bank_account_id, "percent": s.percent or 0} for s in percent_splits]
+                sub_total, [{"bankAccountId": s.bank_account_id, "percent": s.percent or 0} for s in percent_splits],
+                business.vat_rate(),
             )
         else:
             bank = _currency_bank(currency, raw_splits, bank_accounts, location.client_id)
@@ -209,7 +211,7 @@ def compute_invoice(location_id, kind, rate_hours=None, catering_quantities=None
                 )
                 continue
             by_id.setdefault(bank.id, bank)
-            computed = calc_splits(sub_total, [{"bankAccountId": bank.id, "percent": 100}])
+            computed = calc_splits(sub_total, [{"bankAccountId": bank.id, "percent": 100}], business.vat_rate())
 
         for s in computed:
             account = by_id.get(s["bankAccountId"])
@@ -373,6 +375,7 @@ def location_invoices(request):
 
     created = []
     with transaction.atomic():
+        numbering.guard([c for c in custom if c])
         for i, split in enumerate(splits):
             if i < len(custom) and custom[i]:
                 number = custom[i]
@@ -403,6 +406,7 @@ def location_invoices(request):
                 sub_total=split["subTotal"],
                 split_amount=split["splitAmount"],
                 vat=split["vat"],
+                vat_rate=business.vat_rate(),
                 total=split["total"],
                 posted=False,
                 paid=False,
@@ -456,7 +460,8 @@ def location_invoice_item(request, invoice_id):
         inv.split_amount = match["splitAmount"]
         inv.vat = match["vat"]
         inv.total = match["total"]
-        if body.get("invoiceNumber"):
+        if body.get("invoiceNumber") and body["invoiceNumber"] != inv.invoice_number:
+            numbering.guard([body["invoiceNumber"]], exclude_location_id=inv.id)
             inv.invoice_number = body["invoiceNumber"]
         if "paymentTermsDays" in body:
             inv.payment_terms_days = body.get("paymentTermsDays")

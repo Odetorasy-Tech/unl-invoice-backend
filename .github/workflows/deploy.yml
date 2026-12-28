@@ -71,6 +71,8 @@ jobs:
             fi
             exit 1
           fi
+          # a generated migration that would drop or rename data stops here (review it by hand)
+          python scripts/check_new_migrations.py
           if [ -n "$(git status --porcelain api/migrations)" ]; then
             git status --short api/migrations
             git config user.name "github-actions[bot]"

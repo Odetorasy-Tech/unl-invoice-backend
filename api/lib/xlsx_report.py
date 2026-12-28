@@ -1,6 +1,6 @@
 """Plain Excel exports for the tracking lists."""
+from django.utils import timezone
 import io
-from datetime import datetime
 
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
@@ -12,7 +12,7 @@ def build_report(title: str, columns, rows, money_keys=()):
     wb = Workbook()
     ws = wb.active
     ws.title = title[:31]
-    ws.append([f"{title} - generated {datetime.now():%d %b %Y %H:%M}"])
+    ws.append([f"{title} - generated {timezone.localtime():%d %b %Y %H:%M}"])
     ws["A1"].font = Font(bold=True, size=12)
     ws.append([])
     ws.append([h for _, h, _ in columns])

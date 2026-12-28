@@ -55,6 +55,9 @@ MIDDLEWARE = [
     "django.middleware.security.SecurityMiddleware",
     "django.middleware.common.CommonMiddleware",
     "api.lib.middleware.ClearStaleSessionCookieMiddleware",
+    # long requests sent as jobs answer at once; the copy that does the work goes through the
+    # audit log and everything after it
+    "api.lib.middleware.BackgroundJobMiddleware",
     "api.lib.audit.AuditLogMiddleware",
 ]
 
@@ -110,14 +113,15 @@ DATABASES = {
 DEFAULT_AUTO_FIELD = "django.db.models.AutoField"
 
 USE_TZ = True
-TIME_ZONE = "UTC"
+# Dates ("today", sent dates, due dates, report names) follow the office's time zone.
+# Stored times stay in UTC (USE_TZ).
+TIME_ZONE = env("TIME_ZONE", "Africa/Lagos")
 USE_I18N = False
 
 REST_FRAMEWORK = {
     "DEFAULT_RENDERER_CLASSES": ["rest_framework.renderers.JSONRenderer"],
     "DEFAULT_PARSER_CLASSES": [
         "rest_framework.parsers.JSONParser",
-        "rest_framework.parsers.FormParser",
     ],
     "DEFAULT_AUTHENTICATION_CLASSES": ["api.lib.authentication.SessionTokenAuthentication"],
     "DEFAULT_PERMISSION_CLASSES": ["api.lib.permissions.RoleAccess"],
@@ -128,11 +132,14 @@ REST_FRAMEWORK = {
 # ---- CORS (same rule as the Express app: one frontend origin, cookies on)
 CORS_ALLOWED_ORIGINS = env_list("FRONTEND_URL")
 CORS_ALLOW_CREDENTIALS = True
+# extra addresses allowed to send changes with the login cookie (besides FRONTEND_URL)
+CSRF_EXTRA_ORIGINS = env_list("CSRF_EXTRA_ORIGINS", "")
 
 # ---- Auth
 AUTH_SECRET = env("AUTH_SECRET", required=True)  # signs 5-minute MFA challenges
 SESSION_COOKIE_NAME_APP = "sid"
-SESSION_TTL_DAYS = 30
+SESSION_TTL_DAYS = int(env("SESSION_TTL_DAYS", "30"))  # longest a login lasts
+SESSION_IDLE_HOURS = int(env("SESSION_IDLE_HOURS", "12"))  # ends after this long without use
 COOKIE_SAME_SITE = env("COOKIE_SAME_SITE", "lax").capitalize()  # Lax / None / Strict
 TOTP_ISSUER = env("TOTP_ISSUER", "Uniterm Invoice")
 
@@ -140,6 +147,10 @@ TOTP_ISSUER = env("TOTP_ISSUER", "Uniterm Invoice")
 AWS_REGION = env("AWS_REGION", "af-south-1")
 S3_BUCKET = env("AWS_FILES_BUCKET", required=True)
 S3_PRIVATE_PREFIX = "private-documents/"
+MAX_UPLOAD_MB = int(env("MAX_UPLOAD_MB", "25"))  # largest file a user may upload
+# Client emails carry the PDF the app drew in the browser (same as Download). Set to false only
+# to let older app versions send with the server's own drawing.
+REQUIRE_BROWSER_PDF = env_bool("REQUIRE_BROWSER_PDF", True)
 S3_PUBLIC_PREFIX = "public-assets/"
 # Public base URL of this API, used to build links to public assets
 # (signatures, profile images), e.g. https://api.example.com

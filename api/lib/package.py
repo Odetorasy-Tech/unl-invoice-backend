@@ -62,4 +62,30 @@ def build_package(base_pdf: bytes, attachments):
     writer.write(out)
     from .pdf_optimize import optimize_pdf  # lossless; keeps emails small
 
-    return optimize_pdf(out.getvalue()), warnings
+    return optimize_pdf(unlock(out.getvalue())), warnings
+
+
+def unlock(data: bytes) -> bytes:
+    """
+    Makes a merged package editable in Acrobat. A signed supporting document brings its form
+    (signature fields, SigFlags "signed, append only") into the whole file, and Acrobat then
+    blocks editing every page, the invoice included. The signature's look is kept: each field's
+    appearance is drawn onto its page, then the form and its permissions are removed.
+    Returns the original bytes if anything goes wrong.
+    """
+    import pikepdf
+
+    try:
+        with pikepdf.open(io.BytesIO(data)) as pdf:
+            if "/AcroForm" not in pdf.Root and "/Perms" not in pdf.Root:
+                return data
+            pdf.flatten_annotations(mode="all")
+            for key in ("/AcroForm", "/Perms"):
+                if key in pdf.Root:
+                    del pdf.Root[key]
+            out = io.BytesIO()
+            pdf.save(out)
+            return out.getvalue()
+    except Exception:  # noqa: BLE001
+        log.exception("Could not unlock merged PDF")
+        return data

@@ -606,7 +606,7 @@ def new_invoice(kind, r, number, client_ids):
         vat = total - base
         invoice_date = None
     period = _period(r.get("month"))
-    invoice_date = invoice_date or _date(r.get("submittedDate")) or _month_end(period) or date.today().isoformat()
+    invoice_date = invoice_date or _date(r.get("submittedDate")) or _month_end(period) or timezone.localdate().isoformat()
     description = _text(r.get("serviceType")) or "Added from the offline tracker"
     return {
         "invoice_number": number,
@@ -826,7 +826,7 @@ def _update_doc(kind, r, doc_type, obj, counts, import_id):
             gross, wht, ncd, net = _payment_values(kind, r, currency)
             if gross is not None or net is not None:
                 pay_date = (_date(r.get("paymentDate")) or _date(r.get("expectedDate"))
-                            or _date(r.get("submittedDate")) or date.today().isoformat())
+                            or _date(r.get("submittedDate")) or timezone.localdate().isoformat())
                 model.objects.create(
                     **{fk: obj.id}, payment_date=pay_date, gross_amount=gross if gross is not None else net,
                     wht_amount=wht, ncd_amount=ncd, net_amount_received=net if net is not None else gross,

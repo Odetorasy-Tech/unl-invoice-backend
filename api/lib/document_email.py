@@ -449,7 +449,7 @@ def build_item_package(item: Item):
     if item.prebuilt is not None:
         from .pdf_optimize import optimize_pdf  # lossless; keeps emails small
 
-        return optimize_pdf(item.prebuilt), []
+        return optimize_pdf(package.unlock(item.prebuilt)), []
     files = []
     for filename, content_type, object_path in item.supporting:
         try:

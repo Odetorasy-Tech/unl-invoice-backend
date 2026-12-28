@@ -19,7 +19,6 @@ The rate used and both amounts are saved on the WCC, so a later change of the
 location's rate does not change it (unless the WCC is recalculated on purpose).
 Older WCCs without a value currency keep their typed USD and NGN totals.
 """
-from datetime import date
 from decimal import ROUND_HALF_UP, Decimal
 
 from api.lib.errors import ApiError
@@ -29,6 +28,13 @@ ZERO = Decimal(0)
 CENT = Decimal("0.01")
 HUNDRED = Decimal(100)
 
+
+
+def _today():
+    """Today in the office's time zone (settings.TIME_ZONE)."""
+    from django.utils import timezone
+
+    return timezone.localdate()
 
 def _d(v) -> Decimal:
     return Decimal(str(v)) if v not in (None, "") else ZERO
@@ -76,14 +82,14 @@ def apply(w, refresh_rate=False, rate_override=None):
     if override < 0:
         raise ApiError("The exchange rate must be more than 0.", 400)
     if pct and override:
-        w.fx_rate, w.fx_rate_date = override, date.today()
+        w.fx_rate, w.fx_rate_date = override, _today()
     elif pct and (refresh_rate or not w.fx_rate):
         loc = Location.objects.filter(id=w.location_id).first() if w.location_id else None
         if not loc:
             raise ApiError("Pick the WCC's location: its exchange rate is used for the split.", 400)
         if not loc.exchange_rate:
             raise ApiError(f"{loc.name} has no exchange rate. Set it in Settings > Locations first.", 400)
-        w.fx_rate, w.fx_rate_date = loc.exchange_rate, loc.exchange_rate_date or date.today()
+        w.fx_rate, w.fx_rate_date = loc.exchange_rate, loc.exchange_rate_date or _today()
     if not pct:
         w.split_enabled, w.split_percent = False, None
     value = w.total_usd if w.value_currency == "USD" else w.total_ngn

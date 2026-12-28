@@ -252,6 +252,9 @@ def _handle(request, make_bundle):
         es = EmailSettings.objects.filter(id=1).first()
         if es and es.approval_required and not has_role(request.user, "APPROVER"):
             raise ApiError("Client emails need approval first: use \"Send for approval\"", 403)
+    if not body.get("attachments") and settings.REQUIRE_BROWSER_PDF:
+        # one renderer for everything clients receive: the app's own PDF (same as Download)
+        raise ApiError("The app was updated. Refresh the page, then send the email again.", 409)
     bundle = de.use_prebuilt(make_bundle(body.get("useEffectiveQuantityOnly", False)), body.get("attachments"))
     return Response(
         de.send(

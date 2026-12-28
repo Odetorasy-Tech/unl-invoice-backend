@@ -47,6 +47,34 @@ def presigned_put(key: str, content_type: str | None = None) -> str:
     )
 
 
+def object_size(key: str) -> int | None:
+    """Size in bytes of a stored object, or None if it is missing."""
+    try:
+        return int(s3().head_object(Bucket=settings.S3_BUCKET, Key=key).get("ContentLength") or 0)
+    except Exception:  # noqa: BLE001 - missing or not readable
+        return None
+
+
+def check_upload(object_path: str):
+    """Refuses a missing upload, or one over MAX_UPLOAD_MB (the file is deleted)."""
+    from .errors import ApiError
+
+    path = str(object_path or "")
+    for prefix in ("/api/storage/objects/", "api/storage/objects/"):
+        if path.startswith(prefix):
+            path = path[len(prefix):]
+    key = private_key(path)
+    size = object_size(key)
+    if size is None:
+        raise ApiError("The file did not finish uploading. Please add it again.", 400)
+    if size > settings.MAX_UPLOAD_MB * 1024 * 1024:
+        try:
+            s3().delete_object(Bucket=settings.S3_BUCKET, Key=key)
+        except Exception:  # noqa: BLE001
+            pass
+        raise ApiError(f"The file is {size / 1024 / 1024:.1f} MB. The limit is {settings.MAX_UPLOAD_MB} MB.", 400)
+
+
 def presigned_get(key: str, filename: str | None = None) -> str:
     params = {"Bucket": settings.S3_BUCKET, "Key": key}
     if filename:

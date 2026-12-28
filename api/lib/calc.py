@@ -12,7 +12,7 @@ $4,519.19; total $64,774.99 (see tests/test_calc.py).
 """
 from decimal import ROUND_HALF_UP, Decimal
 
-VAT_RATE = Decimal("0.075")
+VAT_RATE = Decimal("0.075")  # only a fallback: the rate in use is a setting (api/lib/business.vat_rate)
 _3DP = Decimal("0.001")
 _2DP = Decimal("0.01")
 HUNDRED = Decimal(100)
@@ -83,7 +83,7 @@ def sum_amounts(amounts) -> Decimal:
     return round2(sum((D(a) for a in amounts), Decimal(0)))
 
 
-def calc_splits(sub_total, splits):
+def calc_splits(sub_total, splits, vat_rate=None):
     """
     splits: [{"bankAccountId": int, "percent": number}] summing to 100.
     Each share is rounded to 2dp; any rounding remainder goes to the last
@@ -98,7 +98,7 @@ def calc_splits(sub_total, splits):
         amounts[-1] = round2(amounts[-1] + remainder)
     out = []
     for s, amount in zip(splits, amounts, strict=False):
-        vat = round2(amount * VAT_RATE)
+        vat = round2(amount * (VAT_RATE if vat_rate is None else D(vat_rate)))
         out.append(
             {
                 "bankAccountId": s["bankAccountId"],
@@ -114,7 +114,7 @@ def calc_splits(sub_total, splits):
 # ---------------------------------------------------------------- general invoices
 
 
-def calc_invoice_totals(line_items, markup_percent, apply_vat_on_subtotal, markup_amount=None):
+def calc_invoice_totals(line_items, markup_percent, apply_vat_on_subtotal, markup_amount=None, vat_rate=None):
     """
     Same rules as invoices.ts calcTotals():
       subTotalA = sum(qty x rate)
@@ -132,10 +132,11 @@ def calc_invoice_totals(line_items, markup_percent, apply_vat_on_subtotal, marku
         markup = D(markup_percent)
         service = round2(sub_a * (markup / HUNDRED))
     sub_b = sub_a + service
+    rate = VAT_RATE if vat_rate is None else D(vat_rate)
     if markup > 0:
-        vat = round2(service * VAT_RATE)
+        vat = round2(service * rate)
     elif markup == 0 and apply_vat_on_subtotal:
-        vat = round2(sub_a * VAT_RATE)
+        vat = round2(sub_a * rate)
     else:
         vat = Decimal(0)
     return {"subTotalA": sub_a, "serviceCharge": service, "subTotalB": sub_b, "vat": vat, "total": sub_b + vat,

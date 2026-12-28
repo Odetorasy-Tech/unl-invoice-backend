@@ -165,6 +165,8 @@ def request_approval(request, document_type, key):
     if not to:
         raise ApiError("Add the client's To address first", 400)
     attachments = [dict(a) for a in b["attachments"]]
+    if not attachments and settings.REQUIRE_BROWSER_PDF:
+        raise ApiError("The app was updated. Refresh the page, then send for approval again.", 409)
     bundle = de.use_prebuilt(_bundle(document_type, key, request.user, b["useEffectiveQuantityOnly"]), attachments)
     summary = bundle.values.get("invoiceNumbers") or bundle.values.get("invoiceNumber") or bundle.values.get("wccNumber") or ""
     approval = EmailApproval.objects.create(

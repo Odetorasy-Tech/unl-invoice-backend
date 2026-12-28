@@ -121,15 +121,26 @@ def draw_prepared_by(doc: Doc, info, x, y, *, font, signature_bytes=None, font_s
 
 
 def client_flags(client):
-    code = client.get("code") or ""
+    """The client's invoice layout (Settings -> Clients -> Invoice layout; api/lib/business.py)."""
+    from api.lib import business
+
+    p = business.client_profile(client)
     return {
-        "isHelix": code == "HELIX",
-        "isEsso": code == "ESSO",
-        "isRen": code == "REN",
-        "isSnepco": code == "SNEPCO",
-        "isHPtp": code in ("HPTP", "H-PTP"),
-        "isRenOrSnepco": code in ("REN", "SNEPCO"),
+        "tin": p["tinNumber"] or business.company_profile()["tinNumber"],
+        "wellInBillTo": bool(p["wellNameInBillTo"]),
+        "poLabel": p["poLabel"],
+        "rigLabel": p["rigLabel"],
+        "seBeside": bool(p["showSeBesidePo"]),
+        "showPeriod": bool(p["showPeriod"]),
     }
+
+
+def vat_line_label(invoice) -> str:
+    """'7.5% Vat on Sub Mark Up (PHV...)' with the invoice's own rate and the company's VAT number."""
+    from api.lib import business
+
+    rate = invoice.get("vatRate")
+    return business.vat_label(float(rate) * 100 if rate not in (None, "") else None)
 
 
 def _bill_to(doc: Doc, client, y, contract_no, well_name, flags):
@@ -143,8 +154,11 @@ def _bill_to(doc: Doc, client, y, contract_no, well_name, flags):
     y += (len(name_lines) - 1) * 5
     doc.set_font("helvetica", "normal")
     address = list(client.get("addressLines") or [])
-    if not any("Attention:" in str(l) for l in address):
-        address.append(ATTENTION)
+    from api.lib import business
+
+    attention = business.company_profile()["attentionLine"] or ATTENTION
+    if attention and not any("Attention:" in str(l) for l in address):
+        address.append(attention)
     for i, line in enumerate(address):
         doc.text(str(line), MARGIN_X + 16, y + (i + 1) * 5)
     y += (len(address) + 1) * 5
@@ -152,12 +166,12 @@ def _bill_to(doc: Doc, client, y, contract_no, well_name, flags):
     doc.set_font("helvetica", "bold")
     doc.text("TIN Number:", MARGIN_X, y + 3)
     doc.set_font("helvetica", "normal")
-    doc.text("56-2360042" if flags["isEsso"] else "03815261-0001", MARGIN_X + 28, y + 3)
+    doc.text(flags["tin"], MARGIN_X + 28, y + 3)
     doc.set_font("helvetica", "bold")
     doc.text("Contract No:", MARGIN_X, y + 8)
     doc.set_font("helvetica", "normal")
     doc.text(contract_no or "", MARGIN_X + 28, y + 8)
-    if flags["isEsso"] or flags["isRenOrSnepco"] or flags["isHPtp"]:
+    if flags["wellInBillTo"]:
         doc.set_font("helvetica", "bold")
         doc.text("Well Name:", MARGIN_X, y + 13)
         doc.set_font("helvetica", "normal")
@@ -227,11 +241,7 @@ def _bank_block(doc: Doc, snapshot, y, layout):
 def _ref_label(flags, is_po):
     if not is_po:
         return "NON PO REF NO:"
-    if flags["isEsso"]:
-        return "PO:"
-    if flags["isRenOrSnepco"]:
-        return "Po:"
-    return "PO NUMBER:"
+    return flags["poLabel"]
 
 
 def _meta_top(doc: Doc, invoice, top):
@@ -298,7 +308,7 @@ def invoice_table(invoice):
             ]
         )
         body.append(["", "", "", "", ""])
-    body.append(["", C("7.5% Vat on Sub Mark Up (PHV21002504498)", fontStyle="bold"), "", "", C(fmt(invoice.get("vat")), **bold_r)])
+    body.append(["", C(vat_line_label(invoice), fontStyle="bold"), "", "", C(fmt(invoice.get("vat")), **bold_r)])
 
     if invoice.get("isSplit"):
         display_total = Decimal(str(invoice.get("splitAmount") or 0)) + Decimal(str(invoice.get("vat") or 0))
@@ -344,14 +354,14 @@ def invoice_pdf(invoice, client, users=(), signature_bytes=None) -> bytes:
     ry += 5
 
     if invoice.get("seNumber") or invoice.get("rigWellName"):
-        if flags["isEsso"] and invoice.get("invoiceType") == "PO":
+        if flags["seBeside"] and invoice.get("invoiceType") == "PO":
             _labelled(doc, "SE:", invoice.get("seNumber"), right_x, ry)
-        elif not flags["isEsso"] and not flags["isRenOrSnepco"] and not flags["isHPtp"]:
-            _labelled(doc, "Vessel:" if flags["isHelix"] else "Rig/Well Name:", invoice.get("rigWellName"), right_x, ry)
+        elif not flags["seBeside"] and not flags["wellInBillTo"] and flags["rigLabel"]:
+            _labelled(doc, flags["rigLabel"], invoice.get("rigWellName"), right_x, ry)
 
-    y = max(y + (15 if flags["isEsso"] or flags["isRenOrSnepco"] or flags["isHPtp"] else 10), ry + 8)
+    y = max(y + (15 if flags["wellInBillTo"] else 10), ry + 8)
 
-    if not flags["isSnepco"]:
+    if flags["showPeriod"]:
         doc.set_font("helvetica", "bold")
         doc.set_font_size(10)
         doc.text(f"PERIOD: {invoice.get('period') or ''}", PAGE_WIDTH - MARGIN_X, y, "right")
@@ -455,7 +465,7 @@ def location_table(invoice):
     split = invoice.get("splitPercent")
     if split and Decimal(str(split)) != 100:
         body.append(["", C(f"{js_num(split)}% Split ({curr})", fontStyle="bold"), "", "", C(fmt4(invoice.get("splitAmount")), **bold_r)])
-    body.append(["", C("7.5% Vat on Sub Mark Up(PHV21002504498)", fontStyle="bold"), "", "", C(fmt4(invoice.get("vat")), **bold_r)])
+    body.append(["", C(vat_line_label(invoice), fontStyle="bold"), "", "", C(fmt4(invoice.get("vat")), **bold_r)])
     words = spell_currency(invoice.get("total"), "Naira" if is_ngn else "Dollars", "Kobo" if is_ngn else "Cents")
     body.append(
         [
@@ -496,14 +506,16 @@ def location_invoice_pdf(invoice, client, users=(), signature_bytes=None) -> byt
     ry += 5
 
     if se_number or invoice.get("locationName"):
-        if flags["isEsso"] and is_po:
+        if flags["seBeside"] and is_po:
             _labelled(doc, "SE:", se_number, right_x, ry)
-        elif not flags["isEsso"] and not flags["isRenOrSnepco"] and not flags["isHPtp"]:
-            _labelled(doc, "Vessel:" if flags["isHelix"] else "Location Name:", invoice.get("locationName"), right_x, ry)
+        elif not flags["seBeside"] and not flags["wellInBillTo"] and flags["rigLabel"]:
+            # location invoices name the location; a client's own label (e.g. "Vessel:") wins
+            label = "Location Name:" if flags["rigLabel"] == "Rig/Well Name:" else flags["rigLabel"]
+            _labelled(doc, label, invoice.get("locationName"), right_x, ry)
 
-    y = max(y + (15 if flags["isEsso"] or flags["isRenOrSnepco"] or flags["isHPtp"] else 10), ry + 8)
+    y = max(y + (15 if flags["wellInBillTo"] else 10), ry + 8)
 
-    if not flags["isSnepco"]:
+    if flags["showPeriod"]:
         doc.set_font("helvetica", "bold")
         doc.set_font_size(10)
         doc.text(f"PERIOD: {invoice.get('period') or ''}", PAGE_WIDTH - MARGIN_X, y, "right")

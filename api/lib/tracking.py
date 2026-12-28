@@ -120,6 +120,8 @@ def pending_postings(client_id=None, currency=None, status=None):
                 "postingStatus": st,
                 "uploadBatchId": up.batch_id if up else None,
                 "uploadedAt": up.batch.created_at.isoformat() if up else None,
+                # SENDING / UNCERTAIN: a direct SAP send is running or its answer was lost (check SAP first)
+                "sapSendState": getattr(obj, "sap_send_state", None),
             }
         )
     out.sort(key=lambda r: (r["postingStatus"], r["invoiceDate"] or "", r["invoiceNumber"]))

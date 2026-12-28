@@ -14,7 +14,7 @@ from api.lib.errors import ApiError
 from api.lib.rows import camel, row
 from api.lib.serial import dec
 from api.lib.validate import int_param, parse
-from api.lib import doc_processing
+from api.lib import doc_processing, storage
 from api.lib.pdf_optimize import NOT_ALLOWED, allowed
 from api.lib import reconcile, wcc_currency
 from api.models import ServiceEntry, Wcc, WccDocument, WccLineItem
@@ -258,6 +258,7 @@ def documents(request, wcc_id):
         raise ApiError("Failed to attach document", 400)
     if not allowed(data["filename"], data.get("contentType") or ""):
         raise ApiError(NOT_ALLOWED, 400)
+    storage.check_upload(data["objectPath"])
     current = WccDocument.objects.filter(wcc_id=wcc_id).aggregate(m=Max("sort_order"))["m"]
     doc = WccDocument.objects.create(
         wcc_id=wcc_id,

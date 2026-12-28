@@ -31,6 +31,7 @@ def create_session(user, request):
     raw = secrets.token_hex(32)
     expires_at = timezone.now() + timedelta(days=settings.SESSION_TTL_DAYS)
     Session.objects.create(
+        last_seen_at=timezone.now(),
         user_id=user.id,
         token=hash_token(raw),
         expires_at=expires_at,
@@ -48,13 +49,18 @@ def raw_token_from(request) -> str | None:
 
 
 def lookup(raw: str):
-    """Valid session (with user) or None. Expired rows are deleted."""
+    """Valid session (with user) or None. Expired or idle rows are deleted."""
     session = Session.objects.select_related("user").filter(token=hash_token(raw)).first()
     if session is None:
         return None
-    if session.expires_at < timezone.now():
+    now = timezone.now()
+    idle = timedelta(hours=settings.SESSION_IDLE_HOURS)
+    if session.expires_at < now or (session.last_seen_at and now - session.last_seen_at > idle):
         session.delete()
         return None
+    # one small write at most every 5 minutes
+    if not session.last_seen_at or now - session.last_seen_at > timedelta(minutes=5):
+        Session.objects.filter(id=session.id).update(last_seen_at=now)
     return session
 
 

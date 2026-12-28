@@ -110,11 +110,6 @@ def doc_detail(request, kind, doc_id):
 
 
 @api_view(["GET"])
-def wcc_detail(request, wcc_id):
-    return Response(rc.view(rc.get_doc("WCC", wcc_id)))
-
-
-@api_view(["GET"])
 def se_detail(request, se_id):
     return Response(rc.se_story(_se(se_id)))
 
