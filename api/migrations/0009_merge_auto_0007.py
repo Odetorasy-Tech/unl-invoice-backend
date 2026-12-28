@@ -10,7 +10,7 @@ from django.db import migrations
 
 class Migration(migrations.Migration):
     dependencies = [
-        ("api", "0007_appuser_companysettings_debitnote_debitnotedocument_and_more"),
+        ("api", "0007_email_approvals"),
         ("api", "0008_offline_approver"),
     ]
 

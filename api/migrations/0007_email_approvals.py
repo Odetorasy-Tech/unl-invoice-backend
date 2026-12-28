@@ -1,5 +1,6 @@
 """Supervisor approval before client emails go out."""
 import django.utils.timezone
+from api.models import new_uuid
 from django.db import migrations, models
 
 
@@ -51,7 +52,7 @@ class Migration(migrations.Migration):
         migrations.CreateModel(
                     name='AppUser',
                     fields=[
-                        ('id', models.CharField(default=api.models.new_uuid, max_length=64, primary_key=True, serialize=False)),
+                        ('id', models.CharField(default=new_uuid, max_length=64, primary_key=True, serialize=False)),
                         ('email', models.CharField(max_length=320, unique=True)),
                         ('first_name', models.CharField(blank=True, max_length=255, null=True)),
                         ('last_name', models.CharField(blank=True, max_length=255, null=True)),
@@ -432,7 +433,7 @@ class Migration(migrations.Migration):
         migrations.CreateModel(
             name='Session',
             fields=[
-                ('id', models.CharField(default=api.models.new_uuid, max_length=64, primary_key=True, serialize=False)),
+                ('id', models.CharField(default=new_uuid, max_length=64, primary_key=True, serialize=False)),
                 ('token', models.CharField(max_length=128, unique=True)),
                 ('expires_at', models.DateTimeField()),
                 ('user_agent', models.CharField(blank=True, max_length=1000, null=True)),
