@@ -715,6 +715,10 @@ class SapConnection(models.Model):
     request_element = models.CharField(max_length=200, default="SalesOrderBundleMaintainRequest_sync")
     request_namespace = models.CharField(max_length=300, default="http://sap.com/xi/SAPGlobal20/Global")
     soap_action = models.TextField(blank=True, default="")
+    # SAP's Query Sales Orders service (api/sap/lookup.py): its link (blank = next to the manage
+    # link) and what its WSDL says the query looks like
+    query_endpoint_url = models.TextField(blank=True, default="")
+    query_details = models.JSONField(blank=True, default=dict)
     connected_by_user_id = models.CharField(max_length=64, null=True, blank=True)
     connected_at = models.DateTimeField(default=timezone.now)
     last_used_at = models.DateTimeField(null=True, blank=True)
@@ -1183,10 +1187,13 @@ class SeChange(models.Model):
 
 class PaymentAdvice(models.Model):
     """
-    A client's payment advice, logged in the app. internal_id (PA-2026-0001) is ours, so an
-    advice can be logged before the client's own number (client_advice_number) is known.
-    Items say which documents it pays and how much. A bank receipt knocked off with an
-    advice number is linked here too (receipt_id).
+    A payment advice, with our own number internal_id (PA-2026-0001). Every payment has one:
+    - LOGGED: a client's advice logged by hand, possibly before the client's own number
+      (client_advice_number) is known; linked to the bank receipt once knocked off (receipt_id);
+    - RECEIPT: made when a bank receipt is knocked off with no logged advice to link to;
+    - DOCUMENT: made when a payment is recorded straight on an invoice or debit note
+      (payment_type + payment_line_id name that payment line).
+    Items say which documents it pays and how much.
     """
 
     id = models.AutoField(primary_key=True)
@@ -1197,6 +1204,9 @@ class PaymentAdvice(models.Model):
     currency = models.CharField(max_length=3)
     amount = models.DecimalField(max_digits=20, decimal_places=2, default=0)
     receipt_id = models.IntegerField(null=True, blank=True, db_index=True)
+    source = models.CharField(max_length=10, default="LOGGED", db_index=True)  # LOGGED | RECEIPT | DOCUMENT
+    payment_type = models.CharField(max_length=20, blank=True, default="")  # DOCUMENT: INVOICE | LOCATION_INVOICE | DEBIT_NOTE
+    payment_line_id = models.IntegerField(null=True, blank=True)  # DOCUMENT: id of the payment line
     notes = models.TextField(blank=True, default="")
     cancelled_at = models.DateTimeField(null=True, blank=True)
     created_by_user_id = models.TextField(blank=True, default="")
@@ -1205,6 +1215,7 @@ class PaymentAdvice(models.Model):
 
     class Meta:
         db_table = "payment_advices"
+        indexes = [models.Index(fields=["payment_type", "payment_line_id"], name="pa_payment_line_idx")]
 
 
 class PaymentAdviceItem(models.Model):

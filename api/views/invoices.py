@@ -453,6 +453,9 @@ def payments(request, invoice_id):
         inv.paid = D(received) >= amount_due(inv)
         inv.updated_at = timezone.now()
         inv.save(update_fields=["paid", "updated_at"])
+        from api.lib import payment_advices
+
+        payment_advices.record_document_payment("INVOICE", inv, payment, request.user)  # every payment gets a PA number
     return Response(serialize_payment(payment), status=201)
 
 

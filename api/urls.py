@@ -207,6 +207,7 @@ urlpatterns = [
     path("sap/products/<int:product_id>", sap.product_item),
     path("sap/direct", sap.send_direct),
     path("sap/direct/resolve", sap.resolve_uncertain),
+    path("sap/check", sap.check_in_sap),
     path("wcc-excess/<int:application_id>", service_entries.excess_item),  # undo an old-style move only
     path("dashboard", dashboard.dashboard),
     path("documents", documents_list.documents),

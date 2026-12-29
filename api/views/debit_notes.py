@@ -163,4 +163,7 @@ def payments(request, debit_note_id):
         dn.paid_date = max(p.payment_date for p in all_payments) if dn.paid else None
         dn.updated_at = timezone.now()
         dn.save(update_fields=["paid", "paid_date", "updated_at"])
+        from api.lib import payment_advices
+
+        payment_advices.record_document_payment("DEBIT_NOTE", dn, payment, request.user)  # every payment gets a PA number
     return Response(serialize_payment(payment), status=201)

@@ -168,6 +168,12 @@ def connect(endpoint: str, username: str, password: str, user_id: str) -> SapCon
             "last_error": None if details else f"Login checked (HTTP {status}); service description not read, using defaults",
         },
     )
+    try:  # live "is it in SAP?" checks: set up now when the query service is next to this one
+        from .lookup import prepare
+
+        prepare(conn)
+    except SapError:
+        pass  # optional: Settings -> SAP -> Query Sales Orders link
     return conn
 
 
@@ -408,13 +414,30 @@ def send(planned_list, check: bool = False, attach: bool = False, user=None, par
     results = []
     for p in planned_list:
         base = {"documentType": p.document_type, "documentId": p.document_id, "invoiceNumber": p.invoice_number}
-        if p.problems or p.order is None:
-            results.append({**base, "status": "SKIPPED", "message": "; ".join(p.problems)})
-            continue
         model = Invoice if p.document_type == "INVOICE" else LocationInvoice
         existing = model.objects.filter(id=p.document_id).values_list("sap_sales_order_number", flat=True).first()
         if existing:  # never create a second sales order for the same invoice
             results.append({**base, "status": "SKIPPED", "message": f"Already in SAP as sales order {existing}"})
+            continue
+        if not check:
+            # consolidation: the invoice may already be in SAP (added there by hand or from the tracker)
+            from .lookup import already_in_sap
+
+            found = already_in_sap(p.invoice_number, conn)
+            if found and "," not in found:
+                model.objects.filter(id=p.document_id).filter(_no_so()).update(
+                    sap_sales_order_number=found, posted=True, updated_at=timezone.now(),
+                    sap_send_state=None, sap_send_started_at=None)
+                results.append({**base, "status": "SKIPPED", "salesOrderId": found,
+                                "message": f"Already in SAP as sales order {found}. Number saved; nothing sent."})
+                continue
+            if found:
+                results.append({**base, "status": "CHECK_SAP",
+                                "message": f"SAP already has sales orders {found} for {p.invoice_number}. Not sent: "
+                                           "type the right one on the invoice."})
+                continue
+        if p.problems or p.order is None:
+            results.append({**base, "status": "SKIPPED", "message": "; ".join(p.problems)})
             continue
         if not check and not claim(model, p.document_id):
             results.append({**base, "status": "CHECK_SAP",

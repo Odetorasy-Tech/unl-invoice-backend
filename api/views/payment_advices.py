@@ -1,4 +1,4 @@
-"""Payment advices: log them (our own ID PA-2026-0001), list, edit, cancel."""
+"""Payment advices (our own ID PA-2026-0001): every payment has one. Log, list, edit, cancel."""
 from django.utils import timezone
 from rest_framework import serializers
 from rest_framework.decorators import api_view
@@ -28,6 +28,13 @@ class AdviceBody(serializers.Serializer):
     items = ItemBody(many=True)
 
 
+class AdviceDetailsBody(serializers.Serializer):
+    """For an advice made from a payment: only these can change (the items follow the payment)."""
+    clientAdviceNumber = serializers.CharField(required=False, allow_blank=True, default="")
+    adviceDate = serializers.DateField(required=False, allow_null=True)
+    notes = serializers.CharField(required=False, allow_blank=True, default="")
+
+
 @api_view(["GET", "POST"])
 def advices(request):
     if request.method == "POST":
@@ -36,6 +43,9 @@ def advices(request):
     qs = PaymentAdvice.objects.order_by("-created_at")
     if client_id := int_param(request.query_params.get("clientId")):
         qs = qs.filter(client_id=client_id)
+    source = (request.query_params.get("source") or "").strip().upper()
+    if source in pa.SOURCE_LABELS:
+        qs = qs.filter(source=source)
     q = (request.query_params.get("q") or "").strip()
     if q:
         qs = qs.filter(internal_id__icontains=q) | qs.filter(client_advice_number__icontains=q)
@@ -50,7 +60,10 @@ def advice_item(request, advice_id):
     if request.method == "PUT":
         if a.cancelled_at:
             raise ApiError("This advice is cancelled.", 400)
-        a = pa.save(a, parse(AdviceBody, request.data), request.user)
+        if (a.source or "LOGGED") != "LOGGED":
+            a = pa.save_details(a, parse(AdviceDetailsBody, request.data))
+        else:
+            a = pa.save(a, parse(AdviceBody, request.data), request.user)
     return Response(pa.advice_json(a))
 
 
@@ -59,6 +72,8 @@ def advice_cancel(request, advice_id):
     a = PaymentAdvice.objects.filter(id=advice_id).first()
     if not a:
         raise ApiError("Payment advice not found.", 404)
+    if (a.source or "LOGGED") == "DOCUMENT":
+        raise ApiError("This advice belongs to a payment recorded on the document. It stays with that payment.", 400)
     if a.receipt_id:
         raise ApiError("This advice was used to knock off a bank receipt. Undo that receipt first.", 400)
     a.cancelled_at = timezone.now()

@@ -1,11 +1,13 @@
 """
-Payment advices logged in the app.
-
-Each advice gets our own ID (PA-2026-0001) when it is logged, so it can be recorded before the
-client's own advice number is known; that number is added later. Items list the documents it
-pays (gross, WHT, NCD, net). Logging an advice does not move money: payments are made from the
-bank receipt (Receive Payment). When a receipt is knocked off with an advice number, the advice
-is linked to that receipt (and created if it was not logged yet).
+Payment advices. Every payment has one, with our own ID (PA-2026-0001):
+- LOGGED: logged by hand, possibly before the client's own advice number is known. Logging does
+  not move money; when the bank receipt is knocked off with that advice, the two are linked.
+- RECEIPT: made when a bank receipt is knocked off and no logged advice matches (with or without
+  the client's advice number).
+- DOCUMENT: made when a payment is recorded straight on an invoice or debit note.
+Items list the documents it pays (gross, WHT, NCD, net). Advices made from a payment can't be
+cancelled or have their items changed: undo the payment instead. Their client number, date and
+note can still be edited.
 """
 from decimal import Decimal
 
@@ -96,39 +98,133 @@ def save(advice: PaymentAdvice | None, body: dict, user=None) -> PaymentAdvice:
     return advice
 
 
+def save_details(advice: PaymentAdvice, body: dict) -> PaymentAdvice:
+    """An advice made from a payment: the client's number, date and note can change, not the items."""
+    number = (body.get("clientAdviceNumber") or "").strip()
+    if number:
+        dup = (PaymentAdvice.objects.filter(client_id=advice.client_id, client_advice_number__iexact=number,
+                                            cancelled_at__isnull=True).exclude(id=advice.id).first())
+        if dup:
+            raise ApiError(f"Payment advice {number} is already logged as {dup.internal_id}.", 400)
+    old_label = advice.client_advice_number or advice.internal_id
+    advice.client_advice_number = number
+    _relabel_documents(advice, old_label, number or advice.internal_id)
+    advice.advice_date = body.get("adviceDate") or advice.advice_date
+    advice.notes = body.get("notes") or ""
+    advice.updated_at = timezone.now()
+    advice.save(update_fields=["client_advice_number", "advice_date", "notes", "updated_at"])
+    return advice
+
+
+def _relabel_documents(advice, old, new):
+    """Documents stamped with this advice's old number get the new one (new = None clears it)."""
+    if old == new:
+        return
+    for it in PaymentAdviceItem.objects.filter(advice_id=advice.id):
+        model = DOC_MODELS.get(it.document_type)
+        if model is not None and hasattr(model, "payment_advice_number"):
+            model.objects.filter(id=it.document_id, payment_advice_number=old).update(payment_advice_number=new)
+
+
 def _stamp_documents(advice, rows):
     """Documents without an advice number get this advice's number (the client's, else ours)."""
     label = advice.client_advice_number or advice.internal_id
     for t, i, *_ in rows:
-        model = DOC_MODELS[t]
+        model = DOC_MODELS.get(t)
+        if model is None:
+            continue
         if hasattr(model, "payment_advice_number"):
             model.objects.filter(id=i).filter(payment_advice_number__isnull=True).update(payment_advice_number=label)
             model.objects.filter(id=i, payment_advice_number="").update(payment_advice_number=label)
 
 
+def _create(fields: dict, items, user=None) -> PaymentAdvice:
+    """items: [(type, document id, gross, wht, ncd, net)]. Call inside a transaction."""
+    day = fields.get("advice_date")
+    year = day.year if hasattr(day, "year") else None  # numbered in the year of the payment
+    advice = PaymentAdvice.objects.create(internal_id=next_internal_id(year),
+                                          created_by_user_id=str(getattr(user, "id", "") or ""), **fields)
+    PaymentAdviceItem.objects.bulk_create([
+        PaymentAdviceItem(advice_id=advice.id, document_type=t, document_id=i, gross=_d(g), wht=_d(w), ncd=_d(n), net=_d(net))
+        for t, i, g, w, n, net in items])
+    _stamp_documents(advice, items)
+    return advice
+
+
 def link_receipt(receipt, pa_number, items, user=None):
-    """Called when a receipt is knocked off: links (or logs) the advice. items = [(type, obj, net)]."""
+    """
+    Called when a receipt is knocked off. Links the logged advice with that number, or makes one
+    (source RECEIPT) so every payment has an advice. items = [(type, document id, gross, wht, ncd, net)].
+    """
     pa_number = (pa_number or "").strip()
-    if not pa_number:
-        return None
-    advice = (PaymentAdvice.objects.filter(client_id=receipt.client_id, cancelled_at__isnull=True)
-              .filter(client_advice_number__iexact=pa_number).first()
-              or PaymentAdvice.objects.filter(internal_id__iexact=pa_number).first())
+    advice = None
+    if pa_number:
+        advice = (PaymentAdvice.objects.filter(client_id=receipt.client_id, cancelled_at__isnull=True)
+                  .filter(client_advice_number__iexact=pa_number).first()
+                  or PaymentAdvice.objects.filter(internal_id__iexact=pa_number, client_id=receipt.client_id,
+                                                  cancelled_at__isnull=True).first())
+        if advice and advice.receipt_id and advice.receipt_id != receipt.id:
+            advice = None  # that advice already paid another receipt: this one gets its own
     if advice is None:
         with transaction.atomic():
-            advice = PaymentAdvice.objects.create(
-                internal_id=next_internal_id(), client_id=receipt.client_id, client_advice_number=pa_number,
-                advice_date=receipt.received_date, currency=receipt.currency,
-                amount=sum((_d(n) for _, _, n in items), ZERO), receipt_id=receipt.id,
-                notes="Logged from Receive Payment", created_by_user_id=str(getattr(user, "id", "") or ""))
-            PaymentAdviceItem.objects.bulk_create([
-                PaymentAdviceItem(advice_id=advice.id, document_type=t, document_id=o.id, gross=_d(n), net=_d(n))
-                for t, o, n in items])
+            advice = _create(dict(
+                client_id=receipt.client_id, client_advice_number=pa_number, advice_date=receipt.received_date,
+                currency=receipt.currency, amount=sum((_d(x[5]) for x in items), ZERO), receipt_id=receipt.id,
+                source="RECEIPT", notes="Made from the knocked-off payment"), items, user)
     elif not advice.receipt_id:
         advice.receipt_id = receipt.id
         advice.updated_at = timezone.now()
         advice.save(update_fields=["receipt_id", "updated_at"])
+        _stamp_documents(advice, items)
     return advice
+
+
+def unlink_receipt(receipt):
+    """The receipt's payments were undone: its own advice is cancelled, a logged one waits again."""
+    now = timezone.now()
+    for a in PaymentAdvice.objects.filter(receipt_id=receipt.id, cancelled_at__isnull=True):
+        if a.source == "RECEIPT":
+            _relabel_documents(a, a.client_advice_number or a.internal_id, None)
+            a.cancelled_at = now
+            a.notes = (a.notes + " · " if a.notes else "") + "Cancelled: the payment was undone"
+        else:
+            a.receipt_id = None
+        a.updated_at = now
+        a.save(update_fields=["cancelled_at", "receipt_id", "notes", "updated_at"])
+
+
+def record_document_payment(doc_type, obj, payment, user=None) -> PaymentAdvice:
+    """A payment recorded straight on a document gets its own advice (source DOCUMENT)."""
+    from api.lib.receipts import _figures
+
+    number, currency, *_ = _figures(doc_type, obj)
+    ref = (payment.reference or "").strip()
+    day = str(payment.payment_date or "")[:10]
+    try:
+        from datetime import date
+
+        advice_date = date.fromisoformat(day)
+    except ValueError:
+        advice_date = timezone.localdate()
+    with transaction.atomic():
+        return _create(dict(
+            client_id=obj.client_id, client_advice_number="", advice_date=advice_date, currency=currency,
+            amount=_d(payment.net_amount_received), source="DOCUMENT", payment_type=doc_type, payment_line_id=payment.id,
+            notes=f"Payment recorded on {number}" + (f" (reference {ref})" if ref else "")),
+            [(doc_type, obj.id, payment.gross_amount, payment.wht_amount, payment.ncd_amount, payment.net_amount_received)],
+            user)
+
+
+SOURCE_LABELS = {"LOGGED": "Client advice", "RECEIPT": "Knocked off", "DOCUMENT": "Recorded on document"}
+
+
+def _payment_id(receipt_id):
+    if not receipt_id:
+        return None
+    from api.models import Receipt
+
+    r = Receipt.objects.filter(id=receipt_id).only("id", "internal_id").first()
+    return (r.internal_id or f"#{r.id}") if r else None
 
 
 def advice_json(a: PaymentAdvice, with_items=True) -> dict:
@@ -138,6 +234,8 @@ def advice_json(a: PaymentAdvice, with_items=True) -> dict:
         "clientCode": client.code if client else "", "clientName": client.name if client else "",
         "clientAdviceNumber": a.client_advice_number, "adviceDate": a.advice_date.isoformat() if a.advice_date else None,
         "currency": a.currency, "amount": float(a.amount), "receiptId": a.receipt_id, "notes": a.notes,
+        "source": a.source or "LOGGED", "sourceLabel": SOURCE_LABELS.get(a.source or "LOGGED", a.source),
+        "paymentId": _payment_id(a.receipt_id),
         "cancelledAt": a.cancelled_at.isoformat() if a.cancelled_at else None, "createdAt": a.created_at.isoformat(),
     }
     if with_items:

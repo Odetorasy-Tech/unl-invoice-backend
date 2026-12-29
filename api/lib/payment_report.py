@@ -126,6 +126,18 @@ def _advices_by_receipt(receipt_ids) -> dict:
     return out
 
 
+def _advices_by_line(keys) -> dict:
+    """{(document type, payment line id): PA number} for payments recorded on the document."""
+    out, by_type = {}, {}
+    for t, i in keys:
+        by_type.setdefault(t, []).append(i)
+    for t, ids in by_type.items():
+        for a in PaymentAdvice.objects.filter(source="DOCUMENT", payment_type=t, payment_line_id__in=ids,
+                                              cancelled_at__isnull=True):
+            out[(t, a.payment_line_id)] = a.client_advice_number or a.internal_id
+    return out
+
+
 # ---------------------------------------------------------------- one payment
 
 def detail(r: Receipt) -> dict:
@@ -149,6 +161,7 @@ def report(*, date_from=None, date_to=None, client_id=None, currency=None) -> di
     rows = lines(date_from=date_from, date_to=date_to, client_id=client_id, currency=currency)
     receipts = {r.id: r for r in Receipt.objects.filter(id__in={x["receiptId"] for x in rows if x["receiptId"]})}
     advices = _advices_by_receipt(receipts.keys())
+    line_advices = _advices_by_line([(x["documentType"], x["paymentLineId"]) for x in rows if not x["receiptId"]])
     groups: "OrderedDict[str, dict]" = OrderedDict()
     for x in rows:
         r = receipts.get(x["receiptId"]) if x["receiptId"] else None
@@ -165,7 +178,7 @@ def report(*, date_from=None, date_to=None, client_id=None, currency=None) -> di
                 "date": r.received_date.isoformat() if r else x["paymentDate"],
                 "bankReference": (r.bank_reference if r else x["reference"]) or "",
                 "adviceNumbers": ", ".join(a["clientAdviceNumber"] or a["internalId"] for a in advices.get(r.id, [])) if r
-                else "",
+                else line_advices.get((x["documentType"], x["paymentLineId"]), ""),
                 "received": float(_d(r.amount)) if r else None,
                 "lines": [],
             }

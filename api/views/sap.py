@@ -185,6 +185,9 @@ def _connection_json():
         "connectedAt": c.connected_at.isoformat() if c else None,
         "lastUsedAt": c.last_used_at.isoformat() if c and c.last_used_at else None,
         "lastError": c.last_error if c else None,
+        # live "is it in SAP?" checks (Query Sales Orders service)
+        "queryEndpointUrl": (c.query_endpoint_url or None) if c else None,
+        "queryReady": bool(c and (c.query_details or {}).get("ok")),
     }
 
 
@@ -194,11 +197,25 @@ class ConnectBody(serializers.Serializer):
     password = serializers.CharField(max_length=500, trim_whitespace=False)
 
 
-@api_view(["GET", "POST", "DELETE"])
-def connection(request):
-    """GET status, POST connect (checks the login with SAP), DELETE disconnect."""
-    from api.sap import direct
+class QueryLinkBody(serializers.Serializer):
+    queryEndpointUrl = serializers.CharField(max_length=1000, required=False, allow_blank=True, default="")
 
+
+@api_view(["GET", "POST", "PUT", "DELETE"])
+def connection(request):
+    """GET status, POST connect (checks the login with SAP), PUT the Query Sales Orders link (tests it), DELETE disconnect."""
+    from api.sap import direct, lookup
+
+    if request.method == "PUT":
+        conn = direct.connection()
+        if not conn:
+            raise ApiError("Connect SAP first.", 400)
+        b = parse(QueryLinkBody, request.data)
+        try:
+            lookup.prepare(conn, b["queryEndpointUrl"].strip() or None)
+        except direct.SapError as exc:
+            raise ApiError(str(exc), 400)
+        return Response(_connection_json())
     if request.method == "POST":
         b = parse(ConnectBody, request.data)
         try:
@@ -246,6 +263,40 @@ def send_direct(request):
     except direct.SapError as exc:
         raise ApiError(str(exc), 400)
     return Response({"results": results, "posted": sum(r["status"] == "POSTED" for r in results)})
+
+
+class CheckItem(serializers.Serializer):
+    documentType = serializers.ChoiceField(choices=["INVOICE", "LOCATION_INVOICE"])
+    id = serializers.IntegerField()
+
+
+class CheckBody(serializers.Serializer):
+    items = CheckItem(many=True)
+
+
+MAX_CHECK = 1000
+
+
+@api_view(["POST"])
+def check_in_sap(request):
+    """Asks SAP whether these invoices are already there (by invoice number = external reference).
+    Found: the SO number is saved and the invoice marked posted. Nothing is created in SAP."""
+    from api.sap import direct, lookup
+
+    body = parse(CheckBody, request.data)
+    if not body["items"]:
+        raise ApiError("Pick at least one invoice.", 400)
+    if len(body["items"]) > MAX_CHECK:
+        raise ApiError(f"Check at most {MAX_CHECK} invoices at a time.", 400)
+    try:
+        results = lookup.check_documents([(i["documentType"], i["id"]) for i in body["items"]], request.user)
+    except direct.SapError as exc:
+        raise ApiError(str(exc), 400)
+    return Response({
+        "results": results,
+        "found": sum(1 for r in results if r["status"] in ("posted", "already set")),
+        "notInSap": sum(1 for r in results if r["status"] == "not in SAP"),
+    })
 
 
 class ResolveBody(serializers.Serializer):

@@ -39,6 +39,7 @@ ALLOWED = [re.compile(p) for p in (
     r"^/api/invoices/bulk$",
     r"^/api/reminders/send$",
     r"^/api/sap/direct$",
+    r"^/api/sap/check$",
     r"^/api/automation/run/[^/]+$",
 )]
 
