@@ -17,7 +17,7 @@ from api.lib.errors import ApiError
 from api.lib.rows import row
 from api.lib.serial import dec
 from api.lib.users import resolve_prepared_by
-from api.lib.validate import Nullable, int_param, parse
+from api.lib.validate import Nullable, currency_param, int_param, parse
 from api.models import Client, Invoice, InvoicePayment
 
 
@@ -524,7 +524,7 @@ def duplicates(request):
     if not client_id or not period:
         return Response([])
     po = (p.get("poNumber") or "").strip().upper()
-    currency = (p.get("currency") or "").upper()
+    currency = currency_param(p.get("currency")) or ""
     try:
         total = D(p.get("total")) if p.get("total") not in (None, "") else None
     except Exception:  # noqa: BLE001

@@ -143,7 +143,8 @@ def advice_json(a: PaymentAdvice, with_items=True) -> dict:
     if with_items:
         items = []
         for it in PaymentAdviceItem.objects.filter(advice_id=a.id).order_by("id"):
-            obj = DOC_MODELS[it.document_type].objects.filter(id=it.document_id).first()
+            model = DOC_MODELS.get(it.document_type)  # an unknown type must not break the whole list
+            obj = model.objects.filter(id=it.document_id).first() if model else None
             items.append({"documentType": it.document_type, "documentId": it.document_id,
                           "number": doc_number(it.document_type, obj) if obj else "", "gross": float(it.gross),
                           "wht": float(it.wht), "ncd": float(it.ncd), "net": float(it.net)})

@@ -6,7 +6,7 @@ from rest_framework.response import Response
 
 from api.lib import receipts as rc
 from api.lib.errors import ApiError
-from api.lib.validate import int_param, parse
+from api.lib.validate import currency_param, int_param, parse
 from api.models import Client, ClientPaymentSettings, Receipt
 
 
@@ -82,7 +82,7 @@ def open_items(request):
     if not client_id:
         raise ApiError("Pick the client.", 400)
     _client(client_id)
-    currency = (request.query_params.get("currency") or "").upper() or None
+    currency = currency_param(request.query_params.get("currency"))
     return Response({
         "settings": rc.settings_json(rc.settings_for(client_id)),
         "items": rc.open_items(client_id, currency),

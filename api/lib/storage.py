@@ -82,12 +82,25 @@ def presigned_get(key: str, filename: str | None = None) -> str:
     return s3().generate_presigned_url("get_object", Params=params, ExpiresIn=DOWNLOAD_URL_TTL)
 
 
+class StorageUnavailable(Exception):
+    """File storage (S3) could not be reached or refused the request."""
+
+
 def get_object(key: str):
     """Returns (body_stream, content_type, content_length). Raises KeyError if missing."""
+    from botocore.exceptions import BotoCoreError, ClientError
+
     try:
         obj = s3().get_object(Bucket=settings.S3_BUCKET, Key=key)
     except s3().exceptions.NoSuchKey as exc:
         raise KeyError(key) from exc
+    except ClientError as exc:
+        # without s3:ListBucket, S3 answers a missing key with 403 AccessDenied, not NoSuchKey
+        if exc.response.get("Error", {}).get("Code") in ("NoSuchKey", "404", "NotFound", "AccessDenied", "403"):
+            raise KeyError(key) from exc
+        raise StorageUnavailable(str(exc)) from exc
+    except BotoCoreError as exc:  # no connection, timeout, bad credentials
+        raise StorageUnavailable(str(exc)) from exc
     return obj["Body"], obj.get("ContentType") or "application/octet-stream", obj.get("ContentLength")
 
 

@@ -9,7 +9,7 @@ from rest_framework.response import Response
 
 from api.lib import document_email as de
 from api.lib.errors import ApiError
-from api.lib.validate import int_param, parse
+from api.lib.validate import currency_param, int_param, parse
 from api.lib.xlsx_report import build_report
 from api.models import Client, ClientReportSettings
 from api.reports import forecast as fc
@@ -37,7 +37,7 @@ def _date(value, name):
 def cash_forecast(request):
     p = request.query_params
     weeks = max(1, min(52, int_param(p.get("weeks")) or 12))
-    return Response(fc.forecast(weeks, int_param(p.get("clientId")), p.get("currency") or None))
+    return Response(fc.forecast(weeks, int_param(p.get("clientId")), currency_param(p.get("currency"))))
 
 
 WCC_COLUMNS = [

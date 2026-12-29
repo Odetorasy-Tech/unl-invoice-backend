@@ -121,12 +121,15 @@ USE_I18N = False
 REST_FRAMEWORK = {
     "DEFAULT_RENDERER_CLASSES": ["rest_framework.renderers.JSONRenderer"],
     "DEFAULT_PARSER_CLASSES": [
-        "rest_framework.parsers.JSONParser",
+        "api.lib.parsers.ObjectJSONParser",  # JSON, and the body must be one object
     ],
     "DEFAULT_AUTHENTICATION_CLASSES": ["api.lib.authentication.SessionTokenAuthentication"],
     "DEFAULT_PERMISSION_CLASSES": ["api.lib.permissions.RoleAccess"],
     "EXCEPTION_HANDLER": "api.lib.errors.exception_handler",
     "UNAUTHENTICATED_USER": None,
+    # "?format=xlsx" is ours (the Excel downloads read it); DRF must not treat it as a renderer
+    # choice, or every Excel download fails with a not-found error.
+    "URL_FORMAT_OVERRIDE": None,
 }
 
 # ---- CORS (same rule as the Express app: one frontend origin, cookies on)

@@ -8,6 +8,12 @@ def parse(serializer_class, data, **kwargs):
     return s.validated_data
 
 
+def currency_param(value):
+    """A currency filter from the query string: NGN or USD, anything else means no filter."""
+    v = (value or "").strip().upper()
+    return v if v in ("NGN", "USD") else None
+
+
 def int_param(value):
     try:
         return int(value)

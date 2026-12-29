@@ -47,7 +47,8 @@ def server_error_body(where="?"):
 
 
 def exception_handler(exc, context):
-    from django.db import IntegrityError
+    from django.db import DataError, IntegrityError
+    from django.http import Http404
 
     if isinstance(exc, IntegrityError):
         text = str(exc)
@@ -58,6 +59,20 @@ def exception_handler(exc, context):
             return Response({"error": "That SE number already exists."}, status=409)
         return Response({"error": "This clashes with something already saved (it may already exist). "
                                   "Refresh the page and check before trying again."}, status=409)
+    from api.lib.storage import StorageUnavailable
+
+    if isinstance(exc, StorageUnavailable):
+        ref = uuid.uuid4().hex[:8].upper()
+        log.error("File storage unavailable %s: %s", ref, str(exc)[:300])
+        return Response({"error": "The file store could not be reached just now. Try again in a minute.", "reference": ref},
+                        status=503)
+    if isinstance(exc, DataError):
+        # the database refused a value (a date like 2026-99-99, an unknown currency, a number too big):
+        # that is bad input, not a server fault. Logged with a code so it can still be looked into.
+        ref = uuid.uuid4().hex[:8].upper()
+        log.warning("Rejected value %s: %s", ref, str(exc).split("\n")[0][:300])
+        return Response({"error": "One of the values sent is not valid (for example a date, an amount or a currency). "
+                                  "Check the form and try again.", "reference": ref}, status=400)
     if isinstance(exc, ApiError):
         return Response({"error": str(exc.detail), **exc.extra}, status=exc.status_code)
     if isinstance(exc, exceptions.NotAuthenticated):
@@ -78,7 +93,7 @@ def exception_handler(exc, context):
                         status=status.HTTP_400_BAD_REQUEST)
     if isinstance(exc, exceptions.MethodNotAllowed):
         return Response({"error": "This action is not available here. Refresh the page and try again."}, status=405)
-    if isinstance(exc, exceptions.NotFound):
+    if isinstance(exc, (exceptions.NotFound, Http404)):
         return Response({"error": "We could not find that. It may have been deleted."}, status=404)
     if isinstance(exc, exceptions.APIException):
         return Response({"error": str(exc.detail)}, status=exc.status_code)
