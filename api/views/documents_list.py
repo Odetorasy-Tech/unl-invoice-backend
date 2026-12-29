@@ -117,6 +117,8 @@ def _row(src: Source, obj) -> dict:
         "date": (getattr(obj, src.date) or "")[:10],
         "dueDate": (getattr(obj, "due_date", None) or "")[:10] or None,
         "sentDate": (obj.sent_date or "")[:10] or None,
+        "rejectedDate": (getattr(obj, "rejected_date", None) or "")[:10] or None,
+        "resubmittedDate": (getattr(obj, "resubmitted_date", None) or "")[:10] or None,
         "currency": obj.currency or "NGN",
         "total": num(getattr(obj, src.total)),
         "paid": bool(obj.paid),
