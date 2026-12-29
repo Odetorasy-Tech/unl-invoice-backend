@@ -1100,6 +1100,8 @@ class Receipt(models.Model):
     STATUSES = ["AWAITING_ADVICE", "ALLOCATED"]
 
     id = models.AutoField(primary_key=True)
+    # our own payment ID, e.g. PMT-2026-0001 (prefix in Settings -> Company); migration 0039
+    internal_id = models.CharField(max_length=40, blank=True, default="", db_index=True)
     client_id = models.IntegerField(db_index=True)
     currency = models.CharField(max_length=3)
     amount = models.DecimalField(max_digits=20, decimal_places=2)

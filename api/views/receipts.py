@@ -1,9 +1,11 @@
 """Receive payments: open invoices with suggested deductions, receipts, knock-off, payment-advice requests."""
+from django.db import transaction
 from django.utils import timezone
 from rest_framework import serializers
 from rest_framework.decorators import api_view
 from rest_framework.response import Response
 
+from api.lib import payment_report
 from api.lib import receipts as rc
 from api.lib.errors import ApiError
 from api.lib.validate import currency_param, int_param, parse
@@ -104,12 +106,14 @@ def receipts(request):
     items = [dict(i) for i in body.get("items") or []]
     if body["knockOff"] and not items:
         raise ApiError("Pick the invoices this money paid for.", 400)
-    receipt = Receipt.objects.create(
-        client_id=body["clientId"], currency=body["currency"], amount=body["amount"],
-        received_date=body["receivedDate"], bank_reference=body["bankReference"].strip(),
-        notes=body["notes"], items=[{"type": i["type"], "id": i["id"]} for i in items],
-        created_by_user_id=str(getattr(request.user, "id", "") or ""),
-    )
+    with transaction.atomic():  # holds the payment-ID lock until the payment is saved
+        receipt = Receipt.objects.create(
+            internal_id=payment_report.next_payment_id(body["receivedDate"]),
+            client_id=body["clientId"], currency=body["currency"], amount=body["amount"],
+            received_date=body["receivedDate"], bank_reference=body["bankReference"].strip(),
+            notes=body["notes"], items=[{"type": i["type"], "id": i["id"]} for i in items],
+            created_by_user_id=str(getattr(request.user, "id", "") or ""),
+        )
     out = {"receipt": None, "result": None, "adviceSentTo": None}
     try:
         if body["knockOff"]:
@@ -172,3 +176,74 @@ def receipt_advice(request, receipt_id):
     body = parse(AdviceBody, request.data)
     sent_to = rc.request_advice(r, request.user, body.get("to"), body.get("cc"), body.get("subject"), body.get("body"))
     return Response({"sentTo": sent_to, "receipt": rc.receipt_json(r)})
+
+
+# ---------------------------------------------------------------- payment detail and report
+
+def _xlsx(data: bytes, filename: str):
+    from django.http import HttpResponse
+
+    resp = HttpResponse(data, content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+    resp["Content-Disposition"] = f'attachment; filename="{filename}"'
+    return resp
+
+
+def _pdf(data: bytes, filename: str):
+    from django.http import HttpResponse
+
+    resp = HttpResponse(data, content_type="application/pdf")
+    resp["Content-Disposition"] = f'inline; filename="{filename}"'
+    return resp
+
+
+def _day(value, name):
+    from datetime import date
+
+    try:
+        return date.fromisoformat(value[:10]) if value else None
+    except ValueError:
+        raise ApiError(f"{name} must be a date (YYYY-MM-DD).", 400)
+
+
+@api_view(["GET"])
+def receipt_detail(request, receipt_id):
+    """One payment: what came in, what it paid, and what the client withheld (VAT, WHT, NCD, other). ?format=xlsx|pdf"""
+    r = _receipt(receipt_id)
+    data = payment_report.detail(r)
+    if request.query_params.get("format") == "pdf":
+        from api.reports.payment_pdf import payment_record_pdf
+
+        return _pdf(payment_record_pdf(data), f"Payment_{data['internalId']}.pdf")
+    if request.query_params.get("format") == "xlsx":
+        one = {"payments": [{
+            "paymentId": data["internalId"], "date": data["receivedDate"], "bankReference": data["bankReference"],
+            "adviceNumbers": ", ".join(a["clientAdviceNumber"] or a["internalId"] for a in data["advices"]),
+            "currency": data["currency"], "lines": data["lines"],
+        }], "totals": {data["currency"]: {"count": 1, **data["totals"]}}}
+        return _xlsx(payment_report.workbook(one, f"Payment {data['internalId']}"), f"Payment_{data['internalId']}.xlsx")
+    return Response(data)
+
+
+@api_view(["GET"])
+def payment_report_view(request):
+    """Payments between two dates: ?from=&to=&clientId=&currency=&format=xlsx|pdf (from/to = date of payment)."""
+    p = request.query_params
+    date_from, date_to = _day(p.get("from"), "from"), _day(p.get("to"), "to")
+    if date_from and date_to and date_to < date_from:
+        raise ApiError("The end date is before the start date.", 400)
+    data = payment_report.report(date_from=date_from, date_to=date_to, client_id=int_param(p.get("clientId")),
+                                 currency=currency_param(p.get("currency")))
+    span = f"{date_from or 'start'}_to_{date_to or timezone.localdate()}"
+    if p.get("format") == "xlsx":
+        return _xlsx(payment_report.workbook(data, "Payment report"), f"Payment_report_{span}.xlsx")
+    if p.get("format") == "pdf":
+        from api.reports.payment_pdf import payment_report_pdf
+
+        bits = []
+        if int_param(p.get("clientId")):
+            c = Client.objects.filter(id=int_param(p.get("clientId"))).first()
+            bits.append(c.name if c else "")
+        if currency_param(p.get("currency")):
+            bits.append(f"{currency_param(p.get('currency'))} only")
+        return _pdf(payment_report_pdf(data, "  ·  ".join(b for b in bits if b)), f"Payment_report_{span}.pdf")
+    return Response(data)

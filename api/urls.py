@@ -138,6 +138,8 @@ urlpatterns = [
     path("payments/receipts/<int:receipt_id>/knock-off", receipts.receipt_knock_off),
     path("payments/receipts/<int:receipt_id>/undo", receipts.receipt_undo),
     path("payments/receipts/<int:receipt_id>/advice", receipts.receipt_advice),
+    path("payments/receipts/<int:receipt_id>/detail", receipts.receipt_detail),
+    path("payments/report", receipts.payment_report_view),
     path("service-entries/<int:se_id>", service_entries.service_entry_item),
     path("wccs/<int:wcc_id>/invoicing-source", wcc.invoicing_source),
     path("wccs/<int:wcc_id>/documents", wcc.documents),

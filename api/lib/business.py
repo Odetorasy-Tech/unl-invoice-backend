@@ -8,6 +8,7 @@ from decimal import Decimal
 
 COMPANY_DEFAULTS = {
     "legalName": "Uniterm Nigeria Limited",
+    "paymentIdPrefix": "PMT",  # payment IDs: <prefix>-<year>-0001
     "offices": [
         {"lines": ["Plot 7C Elf Road, Off Mother Cat,", "Trans Amadi Ind. Layout",
                    "Port Harcourt, Rivers State. Nigeria", "Tel: +234(0)8152778561"],

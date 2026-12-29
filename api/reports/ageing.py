@@ -8,17 +8,15 @@ Ageing: what each client owes, by how long it is overdue, per currency.
 Rows come from tracking.pending_payments, so pro formas are never included.
 """
 from collections import defaultdict
-from decimal import Decimal
 
 from api.lib import templating
 from api.lib.document_email import get_template
 from api.lib.tracking import pending_payments, today
 from api.lib.xlsx_report import build_workbook
 from api.models import Client, ClientEmailSettings, EmailSettings
-from api.pdf.jspdf import C, Doc, auto_table
-from api.pdf.letterhead import DEFAULT_LAYOUT, MARGIN_X, PAGE_WIDTH, decorate_pages, table_margin
 
-from .common import money, per_currency, send_email, sender_values
+from . import kit
+from .common import per_currency, send_email, sender_values
 
 BUCKETS = ["Not due", "1-30 days", "31-60 days", "61-90 days", "Over 90 days", "No due date"]
 
@@ -93,62 +91,67 @@ def excel(data, title):
 
 
 def statement_pdf(client: Client, data) -> bytes:
-    doc = Doc("portrait", "a4")
-    layout = DEFAULT_LAYOUT
-    y = 45
-    doc.set_font("times", "bold")
-    doc.set_font_size(14)
-    doc.text("STATEMENT OF ACCOUNT", PAGE_WIDTH / 2, y, "center")
-    y += 9
-    doc.set_font("helvetica", "normal")
-    doc.set_font_size(10)
-    doc.text(f"Client: {client.name}", MARGIN_X, y)
-    doc.text(f"As at: {today():%d %B %Y}", PAGE_WIDTH - MARGIN_X, y, "right")
-    y += 8
-
+    """
+    The client's statement of account, on the report kit: hero band, what is owed now (per currency),
+    the ageing bar, then one table per currency. Sent to clients, so it carries no links into the app.
+    """
+    as_at = today()
+    rep = kit.Report("Statement", "of account", subtitle=f"{client.name}  ·  as at {as_at:%d %B %Y}",
+                     reference=("Client", client.code or client.name), subject=f"Statement of account for {client.name}")
     by_cur = defaultdict(list)
     for r in data:
         by_cur[r["currency"]].append(r)
-    for cur in sorted(by_cur):
-        items = sorted(by_cur[cur], key=lambda r: (r["date"] or "", r["number"] or ""))
-        doc.set_font("helvetica", "bold")
-        doc.set_font_size(11)
-        doc.text(f"{cur} invoices", MARGIN_X, y)
-        y += 3
-        body = [
-            [r["number"] or "", r["date"] or "", r["dueDate"] or "-", str(r["daysOverdue"] or 0),
-             C(money(r["amountDue"]), halign="right"), C(money(r["received"]), halign="right"),
-             C(money(r["outstanding"]), halign="right")]
-            for r in items
-        ]
-        total = sum(Decimal(str(r["outstanding"])) for r in items)
-        body.append([C("Total outstanding", colSpan=6, fontStyle="bold"), C(money(total), halign="right", fontStyle="bold")])
-        y = auto_table(
-            doc, start_y=y, margin=table_margin(doc, layout),
-            head=[["Invoice", "Date", "Due date", "Days late", f"Amount ({cur})", "Received", "Outstanding"]],
-            body=body,
-            styles={"font": "helvetica", "fontSize": 8.5, "cellPadding": 1.4, "lineWidth": 0.2},
-            head_styles={"fillColor": (31, 56, 100), "textColor": (255, 255, 255), "fontStyle": "bold"},
-            column_styles={0: {"cellWidth": 40}, 1: {"cellWidth": 20}, 2: {"cellWidth": 20},
-                           3: {"cellWidth": 16, "halign": "center"}},
-        ) + 5
-        # ageing line for this currency
-        buckets = defaultdict(float)
-        for r in items:
-            buckets[r["aging"]] += r["outstanding"]
-        y = auto_table(
-            doc, start_y=y, margin=table_margin(doc, layout),
-            head=[[b for b in BUCKETS if b != "No due date"] + ["Total"]],
-            body=[[C(money(buckets.get(b, 0.0)), halign="right") for b in BUCKETS if b != "No due date"]
-                  + [C(money(total), halign="right", fontStyle="bold")]],
-            styles={"font": "helvetica", "fontSize": 8.5, "cellPadding": 1.4, "lineWidth": 0.2},
-            head_styles={"fillColor": (230, 230, 230), "fontStyle": "bold", "halign": "center"},
-        ) + 9
 
     if not data:
-        doc.text("Nothing is outstanding. Thank you.", MARGIN_X, y)
-    decorate_pages(doc, layout)
-    return doc.output()
+        rep.section("Nothing outstanding", bookmark=False)
+        rep.note(f"Every invoice we have sent to {client.name} is settled as at {as_at:%d %B %Y}. Thank you.")
+        return rep.output()
+
+    # 1. the figures that matter most: what is owed, how much of it is late, how old the oldest is
+    curs = sorted(by_cur)
+    for cur in curs:
+        items = by_cur[cur]
+        owed = sum(r["outstanding"] for r in items)
+        late = sum(r["outstanding"] for r in items if (r["daysOverdue"] or 0) > 0)
+        late_count = sum(1 for r in items if (r["daysOverdue"] or 0) > 0)
+        oldest = max((r["daysOverdue"] or 0) for r in items)
+        rep.tiles([
+            {"label": f"Outstanding ({cur})", "value": kit.money(owed, cur), "span": 5, "lead": True,
+             "hint": f"{len(items)} document{'s' if len(items) != 1 else ''}"},
+            {"label": f"Overdue ({cur})", "value": kit.money(late, cur), "span": 4, "lead": True,
+             "tone": "warn" if late > 0 else None,
+             "hint": f"{late_count} past the due date" if late_count else "None past due"},
+            {"label": "Oldest item", "value": f"{oldest} days" if oldest else "Not due", "span": 3, "lead": True,
+             "tone": "warn" if oldest > 90 else None, "hint": "Past the due date" if oldest else "Nothing is late"},
+        ])
+
+    # 2. the breakdown: how old the balance is
+    for cur in curs:
+        buckets = defaultdict(float)
+        for r in by_cur[cur]:
+            buckets[r["aging"]] += r["outstanding"]
+        rep.section(f"How old the {cur} balance is", bookmark=len(curs) > 1)
+        rep.bar([(b, buckets.get(b, 0.0), kit.AGEING_COLOURS[b]) for b in BUCKETS if b != "No due date" or buckets.get(b)], cur)
+
+    # 3. the detail: every open document, oldest first
+    columns = [
+        {"key": "number", "label": "Document", "span": 3, "bold": True},
+        {"key": "dateText", "label": "Date", "span": 2},
+        {"key": "dueText", "label": "Due", "span": 2},
+        {"key": "daysOverdue", "label": "Days late", "span": 1, "align": "right", "tone": "warn"},
+        {"key": "amountDue", "label": "Amount", "span": 2, "align": "right", "money": True},
+        {"key": "outstanding", "label": "Outstanding", "span": 2, "align": "right", "money": True},
+    ]
+    for cur in curs:
+        items = sorted(by_cur[cur], key=lambda r: (str(r["date"] or ""), r["number"] or ""))
+        rows_ = [{**r, "dateText": kit.nice_date(r["date"]), "dueText": kit.nice_date(r["dueDate"]),
+                  "daysOverdue": r["daysOverdue"] or None} for r in items]
+        total = {"number": f"Total {cur}", "amountDue": sum(r["amountDue"] for r in items),
+                 "outstanding": sum(r["outstanding"] for r in items)}
+        rep.section(f"Open {cur} documents", f"Amounts in {cur}")
+        rep.table(columns, rows_, [total])
+    rep.note("Payments received after the date above will show on your next statement.")
+    return rep.output()
 
 
 def recipients(client_id):

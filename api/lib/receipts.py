@@ -289,6 +289,7 @@ def receipt_json(r: Receipt) -> dict:
     client = Client.objects.filter(id=r.client_id).first()
     return {
         "id": r.id,
+        "internalId": r.internal_id or f"#{r.id}",  # payment ID, e.g. PMT-2026-0001
         "clientId": r.client_id,
         "clientCode": client.code if client else "",
         "clientName": client.name if client else "",
