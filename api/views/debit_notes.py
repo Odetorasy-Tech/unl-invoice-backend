@@ -10,6 +10,7 @@ from api.lib.serial import dec
 from api.lib.users import resolve_prepared_by
 from api.lib.validate import Nullable, int_param, parse
 from api.models import Client, DebitNote, DebitNotePayment
+from api.lib.list_export import exportable
 
 from .invoices import serialize_payment
 
@@ -63,6 +64,7 @@ def next_debit_number(request):
 
 
 @api_view(["GET", "POST"])
+@exportable("debit_notes")
 def debit_notes(request):
     if request.method == "GET":
         qs = DebitNote.objects.order_by("-created_at")

@@ -8,6 +8,7 @@ from api.lib import payment_advices as pa
 from api.lib.errors import ApiError
 from api.lib.validate import int_param, parse
 from api.models import PaymentAdvice
+from api.lib.list_export import exportable
 
 
 class ItemBody(serializers.Serializer):
@@ -36,6 +37,7 @@ class AdviceDetailsBody(serializers.Serializer):
 
 
 @api_view(["GET", "POST"])
+@exportable("payment_advices")
 def advices(request):
     if request.method == "POST":
         a = pa.save(None, parse(AdviceBody, request.data), request.user)
@@ -49,7 +51,7 @@ def advices(request):
     q = (request.query_params.get("q") or "").strip()
     if q:
         qs = qs.filter(internal_id__icontains=q) | qs.filter(client_advice_number__icontains=q)
-    return Response([pa.advice_json(a) for a in qs[:500]])
+    return Response([pa.advice_json(a) for a in qs[:50000 if request.query_params.get("format") == "xlsx" else 500]])
 
 
 @api_view(["GET", "PUT"])
@@ -79,3 +81,18 @@ def advice_cancel(request, advice_id):
     a.cancelled_at = timezone.now()
     a.save(update_fields=["cancelled_at"])
     return Response(pa.advice_json(a))
+
+
+@api_view(["GET"])
+def advice_pdf(request, advice_id):
+    """The advice as a PDF, to print or send."""
+    from django.http import HttpResponse
+
+    from api.reports.payment_pdf import payment_advice_pdf
+
+    a = PaymentAdvice.objects.filter(id=advice_id).first()
+    if not a:
+        raise ApiError("Payment advice not found.", 404)
+    resp = HttpResponse(payment_advice_pdf(pa.advice_json(a)), content_type="application/pdf")
+    resp["Content-Disposition"] = f'inline; filename="Payment_advice_{a.internal_id}.pdf"'
+    return resp

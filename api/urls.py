@@ -7,6 +7,7 @@ from api.views import (
     jobs,
     payment_advices,
     reconcile,
+    document_files,
     receipts,
     approvals,
     bulk_invoices,
@@ -169,6 +170,7 @@ urlpatterns = [
     path("payment-advices", payment_advices.advices),
     path("payment-advices/<int:advice_id>", payment_advices.advice_item),
     path("payment-advices/<int:advice_id>/cancel", payment_advices.advice_cancel),
+    path("payment-advices/<int:advice_id>/pdf", payment_advices.advice_pdf),
     path("reports/cash-forecast", reports.cash_forecast),
     path("reports/wccs-to-invoice", reports.wccs_to_invoice),
     path("reports/weekly", reports.weekly_report),
@@ -214,6 +216,7 @@ urlpatterns = [
     path("wcc-excess/<int:application_id>", service_entries.excess_item),  # undo an old-style move only
     path("dashboard", dashboard.dashboard),
     path("documents", documents_list.documents),
+    path("documents/<str:kind>/<int:doc_id>/pdf", document_files.document_pdf),
     path("jobs/<uuid:job_id>", jobs.job_item),
     path("jobs/<uuid:job_id>/download", jobs.job_download),
     # ---- storage

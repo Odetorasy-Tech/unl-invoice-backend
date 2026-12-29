@@ -10,6 +10,7 @@ from api.lib import receipts as rc
 from api.lib.errors import ApiError
 from api.lib.validate import currency_param, int_param, parse
 from api.models import Client, ClientPaymentSettings, Receipt
+from api.lib.list_export import exportable
 
 
 class SettingsBody(serializers.Serializer):
@@ -92,6 +93,7 @@ def open_items(request):
 
 
 @api_view(["GET", "POST"])
+@exportable("receipts")
 def receipts(request):
     if request.method == "GET":
         qs = Receipt.objects.order_by("-received_date", "-id")
@@ -99,7 +101,7 @@ def receipts(request):
             qs = qs.filter(status=status)
         if client_id := int_param(request.query_params.get("clientId")):
             qs = qs.filter(client_id=client_id)
-        return Response([rc.receipt_json(r) for r in qs[:200]])
+        return Response([rc.receipt_json(r) for r in qs[:50000 if request.query_params.get("format") == "xlsx" else 200]])
 
     body = parse(ReceiptBody, request.data)
     _client(body["clientId"])

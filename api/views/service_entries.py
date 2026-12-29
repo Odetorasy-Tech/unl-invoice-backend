@@ -13,6 +13,7 @@ from api.lib import service_entries as se_lib
 from api.lib.errors import ApiError
 from api.lib.validate import int_param, parse
 from api.models import Client, Invoice, LocationInvoice, ServiceEntry, Wcc, WccExcessApplication
+from api.lib.list_export import exportable
 
 
 def _num(v):
@@ -132,6 +133,7 @@ def _apply(se, b):
 
 
 @api_view(["GET", "POST"])
+@exportable("service_entries")
 def service_entries(request):
     if request.method == "GET":
         qs = ServiceEntry.objects.order_by("-id")
@@ -145,7 +147,7 @@ def service_entries(request):
             qs = qs.filter(wcc_id=wcc_id)
         if request.query_params.get("filter") == "no_wcc":
             qs = qs.filter(wcc_id__isnull=True, pfi_id__isnull=True)
-        data = _serialize(qs[:1000])
+        data = _serialize(qs[:50000 if request.query_params.get("format") == "xlsx" else 1000])
         if request.query_params.get("filter") == "no_invoice":
             data = [d for d in data if not d["invoices"]]
         return Response(data)

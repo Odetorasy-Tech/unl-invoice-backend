@@ -114,3 +114,47 @@ def payment_report_pdf(data: dict, filters: str = "") -> bytes:
         rep.section(f"{cur} payments", f"Amounts in {cur}")
         rep.table(columns, rows, [{"paymentId": f"Total {cur}", **t, "ncdOther": t["ncd"] + t["otherDeductions"]}])
     return rep.output()
+
+
+def payment_advice_pdf(a: dict) -> bytes:
+    """One payment advice (PA-YYYY-NNNN): what it pays, document by document, and its payment."""
+    cur = a.get("currency") or "NGN"
+    items = a.get("items") or []
+    rep = kit.Report("Payment", "advice", subtitle=f"{a.get('clientName') or ''}  ·  {kit.nice_date(a.get('adviceDate'))}",
+                     reference=("Advice", a.get("internalId") or ""), subject=f"Payment advice {a.get('internalId')}")
+    gross = sum(i["gross"] for i in items)
+    wht = sum(i["wht"] for i in items)
+    ncd = sum(i["ncd"] for i in items)
+    net = sum(i["net"] for i in items)
+    rep.tiles([
+        {"label": "Gross", "value": kit.money(gross, cur), "span": 3, "lead": True,
+         "hint": f"{len(items)} document{'s' if len(items) != 1 else ''}"},
+        {"label": "WHT", "value": kit.money(wht, cur), "span": 3, "lead": True},
+        {"label": "NCD", "value": kit.money(ncd, cur), "span": 3, "lead": True},
+        {"label": "Net", "value": kit.money(net, cur), "span": 3, "lead": True, "tone": "in"},
+    ])
+    rep.section("Advice")
+    status = "Cancelled" if a.get("cancelledAt") else ("Knocked off" if a.get("receiptId") else "Waiting for the money")
+    rep.facts([
+        ("Our ID", a.get("internalId") or "–"),
+        ("Client's advice number", a.get("clientAdviceNumber") or "not yet"),
+        ("Advice date", kit.nice_date(a.get("adviceDate"))),
+        ("Client", f"{a.get('clientName') or '–'} ({a.get('clientCode') or '–'})"),
+        ("Payment ID", a.get("paymentId") or "–"),
+        ("Status", status),
+    ])
+    rep.section("Documents paid", f"Amounts in {cur}")
+    columns = [
+        {"key": "number", "label": "Document", "span": 4, "bold": True, "link": "_url"},
+        {"key": "gross", "label": "Gross", "span": 2, "align": "right", "money": True},
+        {"key": "wht", "label": "WHT", "span": 2, "align": "right", "money": True},
+        {"key": "ncd", "label": "NCD", "span": 2, "align": "right", "money": True},
+        {"key": "net", "label": "Net", "span": 2, "align": "right", "money": True, "tone": "in"},
+    ]
+    href = {"INVOICE": "/invoices/{}", "LOCATION_INVOICE": "/location-invoices/{}", "DEBIT_NOTE": "/debit-notes/{}"}
+    rows = [{**i, "number": i.get("number") or f"#{i['documentId']}",
+             "_url": kit.app_url(href.get(i["documentType"], "").format(i["documentId"]))} for i in items]
+    rep.table(columns, rows, [{"number": "Total", "gross": gross, "wht": wht, "ncd": ncd, "net": net}])
+    if a.get("notes"):
+        rep.note(f"Notes: {a['notes']}")
+    return rep.output()

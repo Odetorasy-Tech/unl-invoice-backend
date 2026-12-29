@@ -18,6 +18,7 @@ from api.lib.serial import dec
 from api.lib.users import resolve_prepared_by
 from api.lib.validate import Nullable, currency_param, int_param, parse
 from api.models import Client, Invoice, InvoicePayment
+from api.lib.list_export import exportable
 
 
 # ---------------------------------------------------------------- bodies
@@ -176,6 +177,7 @@ def amount_due(inv: Invoice):
 
 
 @api_view(["GET", "POST"])
+@exportable("invoices")
 def invoices(request):
     if request.method == "GET":
         p = request.query_params

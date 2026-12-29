@@ -18,6 +18,7 @@ from api.lib import doc_processing, storage
 from api.lib.pdf_optimize import NOT_ALLOWED, allowed
 from api.lib import reconcile, wcc_currency
 from api.models import ServiceEntry, Wcc, WccDocument, WccLineItem
+from api.lib.list_export import exportable
 
 VENDOR_NAME = "Uniterm Nigeria Limited"
 
@@ -106,6 +107,7 @@ def wcc_detail(w):
 
 
 @api_view(["GET", "POST"])
+@exportable("wccs")
 def wccs(request):
     if request.method == "GET":
         qs = Wcc.objects.all().order_by("id")

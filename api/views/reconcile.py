@@ -7,6 +7,7 @@ from api.lib import reconcile as rc
 from api.lib.errors import ApiError
 from api.lib.validate import int_param, parse
 from api.models import Invoice, SeCoverage, ServiceEntry, Wcc
+from api.lib.list_export import exportable
 
 
 def _se(se_id):
@@ -86,6 +87,7 @@ def candidates(request, se_id):
 
 
 @api_view(["GET"])
+@exportable("reconcile")
 def overview(request):
     """Documents of one kind (WCC or PFI) with their reconciliation, plus totals."""
     kind = _kind(request.query_params.get("kind"))
@@ -200,6 +202,7 @@ def document_flow(request, kind, doc_id):
 
 
 @api_view(["GET"])
+@exportable("excess")
 def excess_breakdown(request, kind, doc_id):
     """The WCC/PFI line by line against what its SEs billed, suggestions, and the excess log."""
     from api.lib import excess_lines

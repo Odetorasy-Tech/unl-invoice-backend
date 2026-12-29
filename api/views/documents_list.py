@@ -21,6 +21,7 @@ from rest_framework.response import Response
 from api.lib.serial import num
 from api.models import DebitNote, Invoice, LocationInvoice
 from api.views.dashboard import stage
+from api.lib.list_export import exportable
 
 KINDS = ("INVOICE", "LOCATION", "PROFORMA", "DEBIT_NOTE")
 
@@ -161,13 +162,14 @@ SORTS = {"date": "date", "number": "number", "total": "total", "client": "client
 
 
 @api_view(["GET"])
+@exportable("documents")
 def documents(request):
     p = request.query_params
     today = timezone.localdate().isoformat()
     kind = p.get("kind") or "ALL"
     try:
         page = max(1, int(p.get("page") or 1))
-        size = min(100, max(10, int(p.get("pageSize") or 25)))
+        size = min(50000 if p.get("format") == "xlsx" else 100, max(10, int(p.get("pageSize") or 25)))
     except ValueError:
         page, size = 1, 25
     sort = p.get("sort") or "-date"
