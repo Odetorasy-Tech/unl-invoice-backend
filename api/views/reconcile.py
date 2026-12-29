@@ -194,3 +194,57 @@ def document_flow(request, kind, doc_id):
     if k not in ("WCC", "PFI", "SE", "INVOICE", "LOCATION_INVOICE"):
         raise ApiError("Unknown document type.", 400)
     return Response(flow.flow(k, doc_id))
+
+
+# ---------------------------------------------------------------- where the excess came from (line by line)
+
+
+@api_view(["GET"])
+def excess_breakdown(request, kind, doc_id):
+    """The WCC/PFI line by line against what its SEs billed, suggestions, and the excess log."""
+    from api.lib import excess_lines
+
+    return Response(excess_lines.breakdown(rc.get_doc(_kind(kind), doc_id)))
+
+
+class ExcessItemBody(serializers.Serializer):
+    seId = serializers.IntegerField()
+    wccLineId = serializers.IntegerField(required=False, allow_null=True)
+    component = serializers.CharField(max_length=500)
+    reason = serializers.ChoiceField(choices=["QTY", "RATE", "NOT_ON_DOC", "OTHER"], required=False, default="OTHER")
+    currency = serializers.ChoiceField(choices=["USD", "NGN"])
+    unit = serializers.CharField(max_length=40, required=False, allow_blank=True, default="")
+    allowedQty = serializers.DecimalField(max_digits=14, decimal_places=4, required=False, allow_null=True)
+    billedQty = serializers.DecimalField(max_digits=14, decimal_places=4, required=False, allow_null=True)
+    excessQty = serializers.DecimalField(max_digits=14, decimal_places=4, required=False, allow_null=True)
+    unitRate = serializers.DecimalField(max_digits=20, decimal_places=4, required=False, allow_null=True)
+    amount = serializers.DecimalField(max_digits=20, decimal_places=2, required=False, allow_null=True)
+    note = serializers.CharField(required=False, allow_blank=True, default="")
+
+
+@api_view(["GET", "POST"])
+def excess_items(request, kind, doc_id):
+    """GET the excess log of a WCC/PFI (?all=1 with removed ones); POST logs one line."""
+    from api.lib import excess_lines
+
+    doc = rc.get_doc(_kind(kind), doc_id)
+    if request.method == "POST":
+        x = excess_lines.save_item(doc, parse(ExcessItemBody, request.data), request.user)
+        return Response(excess_lines.item_json(x), status=201)
+    return Response(excess_lines.items_for(doc.kind, doc.id, include_removed=request.query_params.get("all") == "1"))
+
+
+@api_view(["PUT", "DELETE"])
+def excess_item(request, item_id):
+    from api.lib import excess_lines
+    from api.models import SeExcessItem
+
+    x = SeExcessItem.objects.filter(id=item_id, removed_at__isnull=True).first()
+    if not x:
+        raise ApiError("That excess line was not found. Refresh the page.", 404)
+    doc = rc.get_doc(x.doc_kind, x.doc_id)
+    if request.method == "DELETE":
+        excess_lines.remove_item(x, request.user)
+        return Response({"removed": True})
+    x = excess_lines.save_item(doc, parse(ExcessItemBody, request.data), request.user, item=x)
+    return Response(excess_lines.item_json(x))

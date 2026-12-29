@@ -2,7 +2,6 @@ import time
 import uuid
 
 from django.db import transaction
-from django.db.models import Sum
 from django.utils import timezone
 from rest_framework import serializers
 from rest_framework.decorators import api_view
@@ -38,7 +37,7 @@ from api.models import (
     LocationRate,
 )
 
-from .invoices import PaymentBody, apply_tracking, payment_fields, serialize_payment
+from .invoices import apply_tracking, serialize_payment
 
 
 class RateHoursBody(serializers.Serializer):
@@ -491,20 +490,6 @@ def payments(request, invoice_id):
     if request.method == "GET":
         qs = LocationInvoicePayment.objects.filter(location_invoice_id=invoice_id).order_by("-payment_date")
         return Response([serialize_payment(p) for p in qs])
-    body = parse(PaymentBody, request.data)
-    inv = LocationInvoice.objects.filter(id=invoice_id).first()
-    if not inv:
-        raise ApiError("Not found", 404)
-    with transaction.atomic():
-        payment = LocationInvoicePayment.objects.create(location_invoice_id=invoice_id, **payment_fields(body))
-        settled = (
-            LocationInvoicePayment.objects.filter(location_invoice_id=invoice_id).aggregate(s=Sum("gross_amount"))["s"]
-            or 0
-        )
-        inv.paid = D(settled) >= D(inv.total)
-        inv.updated_at = timezone.now()
-        inv.save(update_fields=["paid", "updated_at"])
-        from api.lib import payment_advices
+    from api.views.invoices import PAID_ONLY_BY_KNOCK_OFF
 
-        payment_advices.record_document_payment("LOCATION_INVOICE", inv, payment, request.user)  # every payment gets a PA number
-    return Response(serialize_payment(payment), status=201)
+    raise ApiError(PAID_ONLY_BY_KNOCK_OFF, 400)  # payments are knocked off on Receive Payment

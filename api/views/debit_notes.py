@@ -1,11 +1,9 @@
 from django.db import IntegrityError, transaction
-from django.db.models import Sum
 from django.utils import timezone
 from rest_framework import serializers
 from rest_framework.decorators import api_view
 from rest_framework.response import Response
 
-from api.lib.calc import D
 from api.lib.errors import ApiError
 from api.lib.rows import row
 from api.lib.serial import dec
@@ -13,7 +11,7 @@ from api.lib.users import resolve_prepared_by
 from api.lib.validate import Nullable, int_param, parse
 from api.models import Client, DebitNote, DebitNotePayment
 
-from .invoices import PaymentBody, payment_fields, serialize_payment
+from .invoices import serialize_payment
 
 
 class DebitNoteBody(serializers.Serializer):
@@ -138,9 +136,10 @@ def tracking(request, debit_note_id):
     for src, dst in (("sentDate", "sent_date"), ("rejectedDate", "rejected_date"), ("resubmittedDate", "resubmitted_date")):
         if src in body:
             setattr(dn, dst, body[src])
-    if body.get("paid") is not None:
-        dn.paid = body["paid"]
-        dn.paid_date = body.get("paidDate") if body["paid"] else None
+    if body.get("paid") is not None and bool(body["paid"]) != bool(dn.paid):
+        from api.views.invoices import PAID_ONLY_BY_KNOCK_OFF
+
+        raise ApiError(PAID_ONLY_BY_KNOCK_OFF, 400)  # paid comes only from Receive Payment
     dn.updated_at = timezone.now()
     dn.save()
     return Response(serialize(dn))
@@ -151,19 +150,6 @@ def payments(request, debit_note_id):
     if request.method == "GET":
         qs = DebitNotePayment.objects.filter(debit_note_id=debit_note_id).order_by("-payment_date")
         return Response([serialize_payment(p) for p in qs])
-    body = parse(PaymentBody, request.data)
-    dn = DebitNote.objects.filter(id=debit_note_id).first()
-    if not dn:
-        raise ApiError("Not found", 404)
-    with transaction.atomic():
-        payment = DebitNotePayment.objects.create(debit_note_id=debit_note_id, **payment_fields(body))
-        all_payments = DebitNotePayment.objects.filter(debit_note_id=debit_note_id)
-        received = all_payments.aggregate(s=Sum("gross_amount"))["s"] or 0
-        dn.paid = D(received) >= D(dn.amount)
-        dn.paid_date = max(p.payment_date for p in all_payments) if dn.paid else None
-        dn.updated_at = timezone.now()
-        dn.save(update_fields=["paid", "paid_date", "updated_at"])
-        from api.lib import payment_advices
+    from api.views.invoices import PAID_ONLY_BY_KNOCK_OFF
 
-        payment_advices.record_document_payment("DEBIT_NOTE", dn, payment, request.user)  # every payment gets a PA number
-    return Response(serialize_payment(payment), status=201)
+    raise ApiError(PAID_ONLY_BY_KNOCK_OFF, 400)  # payments are knocked off on Receive Payment

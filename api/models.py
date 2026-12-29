@@ -1139,6 +1139,58 @@ class LocationExchangeRate(models.Model):
         db_table = "location_exchange_rates"
 
 
+class ArchivedPayment(models.Model):
+    """
+    Payments and "paid" marks that did not come from a knock-off on Receive Payment, moved out of
+    use by migration 0043: only knocked-off payments count, older ones are logged again by hand.
+    kind PAYMENT: a payment line (row = its columns); kind PAID_FLAG: the document was marked paid.
+    Kept so nothing is lost and anything can be looked up later.
+    """
+
+    id = models.AutoField(primary_key=True)
+    kind = models.CharField(max_length=10)  # PAYMENT | PAID_FLAG
+    document_type = models.CharField(max_length=20)  # INVOICE | LOCATION_INVOICE | DEBIT_NOTE
+    document_id = models.IntegerField(db_index=True)
+    document_number = models.TextField(blank=True, default="")
+    row = models.JSONField(default=dict)
+    archived_at = models.DateTimeField(default=timezone.now)
+
+    class Meta:
+        db_table = "archived_payments"
+
+
+class SeExcessItem(models.Model):
+    """
+    Where an SE's excess came from, line by line: e.g. the WCC allowed 6 days of rig rate and the
+    SE billed 8, so 2 days x the daily rate. Logged from the suggested comparison (api/lib/excess_lines.py)
+    or typed by hand. Removing keeps the row (removed_at) for history.
+    """
+
+    id = models.AutoField(primary_key=True)
+    se_id = models.IntegerField(db_index=True)
+    doc_kind = models.CharField(max_length=3)  # WCC | PFI: the document the SE was issued against
+    doc_id = models.IntegerField()
+    wcc_line_id = models.IntegerField(null=True, blank=True)  # the WCC line it relates to, if any
+    component = models.TextField()  # e.g. "Operating rate" or "Catering - breakfast"
+    reason = models.CharField(max_length=12, default="QTY")  # QTY | RATE | NOT_ON_DOC | OTHER
+    currency = models.CharField(max_length=3)
+    unit = models.CharField(max_length=40, blank=True, default="")  # days, hours, meals...
+    allowed_qty = models.DecimalField(max_digits=14, decimal_places=4, null=True, blank=True)
+    billed_qty = models.DecimalField(max_digits=14, decimal_places=4, null=True, blank=True)
+    excess_qty = models.DecimalField(max_digits=14, decimal_places=4, null=True, blank=True)
+    unit_rate = models.DecimalField(max_digits=20, decimal_places=4, null=True, blank=True)
+    amount = models.DecimalField(max_digits=20, decimal_places=2)
+    note = models.TextField(blank=True, default="")
+    created_by_user_id = models.TextField(blank=True, default="")
+    created_at = models.DateTimeField(default=timezone.now)
+    updated_at = models.DateTimeField(null=True, blank=True)
+    removed_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        db_table = "se_excess_items"
+        indexes = [models.Index(fields=["doc_kind", "doc_id"], name="se_excess_doc_idx")]
+
+
 class SeCoverage(models.Model):
     """
     Part (or all) of an SE used to cover a WCC. DIRECT = the SE's own WCC;

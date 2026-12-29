@@ -732,11 +732,9 @@ def plan(sheets, client_ids=None, add_missing=False):
                     elif action == "keep":
                         item["kept"].append(msg)
                 if kind in PAYMENT_KINDS or kind == "BH_OUT":
-                    if _is_paid_row(kind, r):
-                        model, fk = PAYMENT_MODEL[doc_type]
-                        if model.objects.filter(**{fk: obj.id}).exists() or getattr(obj, "paid", False):
-                            continue
-                        item["changes"].append(f"{number}: payment recorded, marked paid")
+                    if _is_paid_row(kind, r) and not getattr(obj, "paid", False):
+                        item["kept"].append(f"{number}: paid on the tracker, still unpaid in the app. "
+                                            "Knock it off on Receive Payment.")
             out.append(item)
     return out
 
@@ -819,26 +817,9 @@ def _update_doc(kind, r, doc_type, obj, counts, import_id):
         if obj.due_date != before:
             fields.append("due_date")
             counts["dueDates"] += 1
-    if (kind in PAYMENT_KINDS or kind == "BH_OUT") and _is_paid_row(kind, r):
-        model, fk = PAYMENT_MODEL[doc_type]
-        if not model.objects.filter(**{fk: obj.id}).exists() and not getattr(obj, "paid", False):
-            currency = getattr(obj, "split_currency", None) or getattr(obj, "currency", "NGN")
-            gross, wht, ncd, net = _payment_values(kind, r, currency)
-            if gross is not None or net is not None:
-                pay_date = (_date(r.get("paymentDate")) or _date(r.get("expectedDate"))
-                            or _date(r.get("submittedDate")) or timezone.localdate().isoformat())
-                model.objects.create(
-                    **{fk: obj.id}, payment_date=pay_date, gross_amount=gross if gross is not None else net,
-                    wht_amount=wht, ncd_amount=ncd, net_amount_received=net if net is not None else gross,
-                    reference=" - ".join(
-                        x for x in ("From offline tracker", str(r.get("paymentAdvice") or ""), str(r.get("paymentRef") or ""),
-                                  str(r.get("bank") or "")) if x
-                    )[:200],
-                )
-                counts["payments"] += 1
-            if hasattr(obj, "paid"):
-                obj.paid = True
-                fields.append("paid")
+    if (kind in PAYMENT_KINDS or kind == "BH_OUT") and _is_paid_row(kind, r) and not getattr(obj, "paid", False):
+        # payments are no longer taken from the tracker: they are knocked off on Receive Payment
+        counts["paidOnTrackerOnly"] = counts.get("paidOnTrackerOnly", 0) + 1
     if r.get("paymentAdvice") and hasattr(obj, "payment_advice_number") and not obj.payment_advice_number:
         obj.payment_advice_number = str(r["paymentAdvice"])[:200]
         fields.append("payment_advice_number")

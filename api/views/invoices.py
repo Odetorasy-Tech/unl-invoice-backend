@@ -3,7 +3,6 @@ from datetime import date, timedelta
 from decimal import Decimal
 
 from django.db import transaction
-from django.db.models import Sum
 from django.utils import timezone
 from rest_framework import serializers
 from rest_framework.decorators import api_view
@@ -98,6 +97,9 @@ class PaymentBody(serializers.Serializer):
 
 def serialize_invoice(inv: Invoice) -> dict:
     return row(inv)
+
+
+PAID_ONLY_BY_KNOCK_OFF = ("Payments are knocked off on Receive Payment. A document is paid only when its payment is knocked off there.")
 
 
 def calc_due_date(base: str, days: int) -> str:
@@ -402,8 +404,9 @@ def apply_tracking(inv, body, client):
     due_dates.refresh(inv, client)
     if body.get("posted") is not None:
         inv.posted = body["posted"]
-    if body.get("paid") is not None:
-        inv.paid = body["paid"]
+    if body.get("paid") is not None and bool(body["paid"]) != bool(inv.paid):
+        # paid comes only from payments knocked off on Receive Payment
+        raise ApiError(PAID_ONLY_BY_KNOCK_OFF, 400)
     if "paymentAdviceNumber" in body:
         inv.payment_advice_number = body["paymentAdviceNumber"]
     if "sapSalesOrderNumber" in body:
@@ -443,20 +446,8 @@ def payments(request, invoice_id):
         qs = InvoicePayment.objects.filter(invoice_id=invoice_id).order_by("-payment_date")
         return Response([serialize_payment(p) for p in qs])
 
-    body = parse(PaymentBody, request.data)
-    inv = Invoice.objects.filter(id=invoice_id).first()
-    if not inv:
-        raise ApiError("Not found", 404)
-    with transaction.atomic():
-        payment = InvoicePayment.objects.create(invoice_id=invoice_id, **payment_fields(body))
-        received = InvoicePayment.objects.filter(invoice_id=invoice_id).aggregate(s=Sum("gross_amount"))["s"] or 0
-        inv.paid = D(received) >= amount_due(inv)
-        inv.updated_at = timezone.now()
-        inv.save(update_fields=["paid", "updated_at"])
-        from api.lib import payment_advices
-
-        payment_advices.record_document_payment("INVOICE", inv, payment, request.user)  # every payment gets a PA number
-    return Response(serialize_payment(payment), status=201)
+    # every payment goes through Receive Payment (knock off), so it is tied to a bank receipt
+    raise ApiError(PAID_ONLY_BY_KNOCK_OFF, 400)
 
 
 class ConvertBody(serializers.Serializer):
