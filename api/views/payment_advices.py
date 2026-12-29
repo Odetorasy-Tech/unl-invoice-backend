@@ -43,6 +43,12 @@ def advices(request):
         a = pa.save(None, parse(AdviceBody, request.data), request.user)
         return Response(pa.advice_json(a), status=201)
     qs = PaymentAdvice.objects.order_by("-created_at")
+    # cancelled advices only when asked for: ?status=cancelled (or all)
+    status = (request.query_params.get("status") or "").strip().lower()
+    if status == "cancelled":
+        qs = qs.filter(cancelled_at__isnull=False)
+    elif status != "all":
+        qs = qs.filter(cancelled_at__isnull=True)
     if client_id := int_param(request.query_params.get("clientId")):
         qs = qs.filter(client_id=client_id)
     source = (request.query_params.get("source") or "").strip().upper()
