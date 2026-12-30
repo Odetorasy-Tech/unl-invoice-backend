@@ -108,11 +108,16 @@ def doc_lines(doc) -> list[dict]:
 # ---------------------------------------------------------------- what its SEs billed
 
 
-def _batches(objs):
-    """One invoice per split batch (the parts repeat the same lines)."""
+def _batches(objs, per_currency=False):
+    """
+    One invoice per split batch: the parts of a split invoice repeat the same lines.
+    Location invoices (per_currency): a batch holds one invoice PER CURRENCY, each with its own lines
+    (the USD lines on one, the NGN lines on the other), so keep one per currency, not one per batch.
+    """
     seen, out = set(), []
     for o in sorted(objs, key=lambda x: x.id):
-        key = getattr(o, "split_batch_id", None) or f"#{o.id}"
+        batch = getattr(o, "split_batch_id", None)
+        key = (f"{batch}:{o.currency}" if per_currency else batch) if batch else f"#{o.id}"
         if key in seen:
             continue
         seen.add(key)
@@ -138,7 +143,7 @@ def billed_lines(doc) -> tuple[list, list]:
             grouped[inv._se].append(inv)
         for se_no, invs in grouped.items():
             se = by_number[se_no]
-            for inv in _batches(invs):
+            for inv in _batches(invs, per_currency=model is LocationInvoice):
                 base = {"seId": se.id, "seNumber": se.se_number, "invoiceNumber": inv.invoice_number}
                 if model is Invoice:
                     cur = inv.currency
