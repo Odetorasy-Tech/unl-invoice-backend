@@ -156,13 +156,15 @@ def billed_lines(doc) -> tuple[list, list]:
                         lines.append({**base, "description": "Markup / service charge", "unit": "", "currency": cur,
                                       "qty": Decimal(1), "rate": _m(inv.service_charge), "amount": _m(inv.service_charge),
                                       "role": "markup"})
+                # A location invoice is in ONE currency (a batch has a USD invoice and an NGN invoice), so
+                # its lines take the invoice's currency. Older lines can say USD on an NGN invoice.
                 elif inv.kind == "RIG_RATE":
                     for li in LocationInvoiceRateLine.objects.filter(location_invoice_id=inv.id).order_by("id"):
-                        lines.append({**base, "description": li.rate_name, "unit": "days", "currency": li.currency,
+                        lines.append({**base, "description": li.rate_name, "unit": "days", "currency": inv.currency or li.currency,
                                       "qty": _d(li.billable_days), "rate": _d(li.daily_rate), "amount": _m(li.amount), "role": ""})
                 else:
                     for li in LocationInvoiceCateringLine.objects.filter(location_invoice_id=inv.id).order_by("id"):
-                        lines.append({**base, "description": li.category, "unit": "", "currency": li.currency,
+                        lines.append({**base, "description": li.category, "unit": "", "currency": inv.currency or li.currency,
                                       "qty": _d(li.quantity), "rate": _d(li.unit_price), "amount": _m(li.amount), "role": ""})
     order = {s.id: n for n, s in enumerate(ses)}
     lines.sort(key=lambda x: order.get(x["seId"], 0))
@@ -194,7 +196,9 @@ def _match(billed: dict, allowed: list[dict]):
     markup = [a for a in same_cur if a["role"] == "markup" and billed["role"] == "markup"]
     if markup:
         return markup[0]
-    best = max(same_cur, key=likeness, default=None)
+    # a rate change is matched by description only when the rates are close (never $39.60 against N38,813)
+    near = [a for a in same_cur if a["rate"] and billed["rate"] and Decimal("0.5") <= billed["rate"] / a["rate"] <= Decimal("2")]
+    best = max(near, key=likeness, default=None)
     return best if best is not None and likeness(best) >= 0.85 else None
 
 
