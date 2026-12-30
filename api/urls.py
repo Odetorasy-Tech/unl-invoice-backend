@@ -135,6 +135,7 @@ urlpatterns = [
     path("reconcile", reconcile.overview),
     path("reconcile/doc/<str:kind>/<int:doc_id>", reconcile.doc_detail),
     path("reconcile/doc/<str:kind>/<int:doc_id>/excess-breakdown", reconcile.excess_breakdown),
+    path("reconcile/doc/<str:kind>/<int:doc_id>/line-link", reconcile.line_link),
     path("reconcile/doc/<str:kind>/<int:doc_id>/excess-items", reconcile.excess_items),
     path("reconcile/excess-items/<int:item_id>", reconcile.excess_item),
     path("reconcile/se-search", reconcile.se_search),

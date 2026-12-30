@@ -335,7 +335,11 @@ def compute(docs: list) -> dict:
         for d in group:
             own = sorted(own_by_doc.get(d.id, []), key=_se_order)
             own_inv = {s.id: invoiced(s, invs.get(s.se_number, [])) for s in own}
-            alloc = allocate(d.needed, [(s.id, own_inv[s.id]) for s in own], d.rate if d.cross_fill else None)
+            alloc = None
+            if not d.cross_fill and any(own_inv[s.id][c] > 0 for s in own for c in CURRENCIES):
+                alloc = allocate_by_lines(d, own, own_inv)
+            if alloc is None:
+                alloc = allocate(d.needed, [(s.id, own_inv[s.id]) for s in own], d.rate if d.cross_fill else None)
             received = _zero()
             for r in received_rows:
                 if getattr(r, field) == d.id:
@@ -416,6 +420,43 @@ def compute(docs: list) -> dict:
     return out
 
 
+def allocate_by_lines(d, own, own_inv) -> dict | None:
+    """
+    Excess decided line by line (an SE is raised from the WCC's own lines at the same rates, so excess
+    is only ever a line billed above the WCC: more units, or more on the line). Each SE's excess is what
+    it billed above the WCC on each line; the rest of what it invoiced covers the document.
+    None (use the totals) when the document has no lines, or an invoiced SE has an invoice without
+    lines in that currency (older invoices), so nothing is ever called excess without a line behind it.
+    """
+    from api.lib import excess_lines as xl
+
+    le = xl.line_excess(d)
+    if le is None:
+        return None
+    for s in own:
+        for c in CURRENCIES:
+            if own_inv[s.id][c] > 0 and (s.id, c) not in le["hasLines"]:
+                return None
+    left = {c: _q(d.needed.get(c)) for c in CURRENCIES}
+    per = {}
+    for s in own:
+        alloc, excess = _zero(), _zero()
+        for c in CURRENCIES:
+            have = _q(own_inv[s.id][c])
+            ex = min(_q(le["excess"].get(s.id, {}).get(c, ZERO)), have)
+            if ex <= TOLERANCE:
+                ex = ZERO
+            cover = min(have - ex, max(left[c], ZERO))
+            alloc[c], excess[c] = cover, ex
+            left[c] -= cover
+        per[s.id] = {"allocated": alloc, "excess": excess}
+    for c in CURRENCIES:
+        if left[c] <= TOLERANCE:
+            left[c] = ZERO
+    covered = {c: _q(d.needed.get(c)) - left[c] for c in CURRENCIES}
+    return {"perSe": per, "covered": covered, "left": left}
+
+
 def settle(excess: dict, used: dict, rate) -> dict:
     """
     What is left after the uses, per currency. A use takes its own currency first; any part of it
@@ -450,7 +491,7 @@ def _flags(settled, rate) -> list:
                        f" (at {rate:,.2f} naira per dollar).")
         if settled["overUsed"][c] > TOLERANCE:
             out.append(f"Over-used by {c} {settled['overUsed'][c]:,.2f}: more excess was used than there is."
-                       " Check the moves below and reverse the wrong one.")
+                       " Press Reverse on the wrong move in the list of excess moves below.")
     return out
 
 
@@ -470,6 +511,22 @@ def view(doc) -> dict:
             seen.add(r.id)
             hist.append(r)
     v["excessMoves"] = [coverage_json(r) for r in hist]
+    # moves made the old way (WCC to WCC, before SE-level tracking): shown with the others, each with
+    # its own Reverse button, because they count against this WCC's excess too
+    if doc.kind == "WCC":
+        from django.db.models import Q
+
+        olds = WccExcessApplication.objects.filter(Q(from_wcc_id=doc.id) | Q(to_wcc_id=doc.id)).order_by("-created_at")
+        nums = dict(Wcc.objects.filter(id__in={x for a in olds for x in (a.from_wcc_id, a.to_wcc_id)})
+                    .values_list("id", "wcc_number"))
+        v["excessMoves"] += [{
+            "id": a.id, "kind": "OLD", "seId": None, "seNumber": "",
+            "source": {"kind": "WCC", "id": a.from_wcc_id, "number": nums.get(a.from_wcc_id) or f"WCC {a.from_wcc_id}", "title": ""},
+            "target": {"kind": "WCC", "id": a.to_wcc_id, "number": nums.get(a.to_wcc_id) or f"WCC {a.to_wcc_id}", "title": ""},
+            "seCurrency": a.currency, "seAmount": float(a.amount), "targetCurrency": a.currency,
+            "targetAmount": float(a.amount), "fxRate": None, "note": a.note or "",
+            "createdAt": a.created_at.isoformat(), "reversedAt": None, "reverseReason": "",
+        } for a in olds]
     old = list(SeCoverage.objects.filter(kind="DIRECT", **({"wcc_id": doc.id} if doc.kind == "WCC" else {"pfi_id": doc.id})))
     v["oldManualCovers"] = [coverage_json(r) for r in old]
     return v

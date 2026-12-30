@@ -1374,3 +1374,20 @@ class ScheduledRun(models.Model):
     class Meta:
         db_table = "scheduled_runs"
         constraints = [models.UniqueConstraint(fields=["job", "slot"], name="scheduled_run_once")]
+
+
+class InvoiceLineLink(models.Model):
+    """A person's choice of which WCC / PFI line an invoice line bills, used before the automatic
+    match (descriptions on an SE or invoice can be edited, so the app can't always tell)."""
+
+    id = models.AutoField(primary_key=True)
+    doc_kind = models.CharField(max_length=4)  # WCC | PFI
+    doc_id = models.IntegerField(db_index=True)
+    line_ref = models.CharField(max_length=60)  # INVOICE:<id>:<index> | RATE:<id> | CATERING:<id>
+    doc_line_key = models.CharField(max_length=40, blank=True, default="")  # W<line id>:<cur> | P<i>:<cur>; "" = not on the doc
+    set_by_user_id = models.TextField(blank=True, default="")
+    created_at = models.DateTimeField(default=timezone.now)
+
+    class Meta:
+        db_table = "invoice_line_links"
+        constraints = [models.UniqueConstraint(fields=["doc_kind", "doc_id", "line_ref"], name="one_link_per_invoice_line")]

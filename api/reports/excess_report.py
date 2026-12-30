@@ -1,13 +1,14 @@
 """
-Excess report: every SE that billed more than its WCC or pro forma allows, shown line by line in
-units, the same way as "Where the excess came from" on the Reconcile page:
+Excess report: every SE with excess STILL AVAILABLE (excess already used to cover another document
+is left out), shown line by line in units, the same way as "Where the excess came from" on the Reconcile page:
 
     component, unit, units on the WCC, units billed, extra units x rate = excess, the SE and invoice.
 
 Each currency of a dual-currency SE is shown on its own. A line is "Logged" when someone recorded the
 reason (SeExcessItem), else "Suggested" (worked out by comparing the lines). Only lines the SE billed on
 an invoice can carry an excess: a logged reason on a line the SE never invoiced is left out. Excess that no line
-explains (the totals do not add up line by line) shows as "Not explained by a line".
+explains can only come from an invoice saved without its lines (older records): shown as
+"Invoice saved without line details", so the invoice can be fixed.
 Filters: client, SE date range, currency.
 """
 from collections import defaultdict
@@ -54,11 +55,13 @@ def build(client_id=None, start: date | None = None, end: date | None = None, cu
     curs = [currency] if currency in CURS else list(CURS)
 
     rows, per_doc = [], []
-    totals = {c: {"excess": 0.0, "lines": 0.0, "logged": 0.0, "notExplained": 0.0, "ses": set()} for c in CURS}
+    totals = {c: {"excess": 0.0, "available": 0.0, "used": 0.0, "lines": 0.0, "logged": 0.0, "notExplained": 0.0,
+                  "ses": set()} for c in CURS}
     for d in docs:
         v = views[(d.kind, d.id)]
+        # only excess still available: what has been used to cover another document is no longer excess
         se_ex = {se["id"]: se for se in v["ses"]
-                 if any(se["excess"][c] > 0.005 for c in curs) and _in_range(se_dates.get(se["id"]), start, end)}
+                 if any(se["excessAvailable"][c] > 1 for c in curs) and _in_range(se_dates.get(se["id"]), start, end)}
         if not se_ex:
             continue
         b = xl.breakdown(d)
@@ -69,13 +72,14 @@ def build(client_id=None, start: date | None = None, end: date | None = None, cu
         logged_keys = set()
         by_se_cur = defaultdict(float)
         for x in b["logged"]:
-            if x["seId"] not in se_ex or x["currency"] not in curs or not x.get("invoiced", True):
+            if x["seId"] not in se_ex or x["currency"] not in curs or not x.get("invoiced", True) \
+                    or se_ex[x["seId"]]["excessAvailable"][x["currency"]] <= 1:
                 continue  # a line the SE never billed on an invoice can't carry an excess
             logged_keys.add((x["seId"], x["wccLineId"], x["component"].strip().lower(), x["reason"], x["currency"]))
             rows.append({**base, **_line(x), "status": "Logged"})
             by_se_cur[(x["seId"], x["currency"])] += x["amount"]
         for s in b["suggestions"]:
-            if s["seId"] not in se_ex or s["currency"] not in curs:
+            if s["seId"] not in se_ex or s["currency"] not in curs or se_ex[s["seId"]]["excessAvailable"][s["currency"]] <= 1:
                 continue
             if (s["seId"], s["wccLineId"], s["component"].strip().lower(), s["reason"], s["currency"]) in logged_keys:
                 continue
@@ -84,20 +88,26 @@ def build(client_id=None, start: date | None = None, end: date | None = None, cu
         doc_ex = {c: 0.0 for c in CURS}
         for se_id, se in se_ex.items():
             for c in curs:
-                ex = se["excess"][c]
-                if ex <= 0.005:
+                ex, avail = se["excess"][c], se["excessAvailable"][c]
+                if avail <= 1:
                     continue
-                doc_ex[c] += ex
+                doc_ex[c] += avail
                 t = totals[c]
                 t["excess"] += ex
+                t["available"] += avail
+                t["used"] += max(ex - avail, 0.0)
                 t["ses"].add(se_id)
+                for r in rows:  # say on each line how much of this SE's excess is still free
+                    if r["seId"] == se_id and r["currency"] == c:
+                        r["seExcess"], r["seAvailable"] = round(ex, 2), round(avail, 2)
                 gap = round(ex - by_se_cur.get((se_id, c), 0.0), 2)
                 if gap > 1:  # the SE's excess is more than its lines explain
                     rows.append({**base, "seId": se_id, "seNumber": se["seNumber"], "invoiceNumber": "",
-                                 "component": "Not explained by a line", "reason": "OTHER", "reasonLabel": "Not explained",
+                                 "component": "Invoice saved without line details", "reason": "OTHER", "reasonLabel": "No line details",
                                  "currency": c, "unit": "", "allowedQty": None, "billedQty": None, "excessQty": None,
-                                 "unitRate": None, "amount": gap, "note": "SE total is above the WCC but no line shows why",
-                                 "status": "Not explained"})
+                                 "unitRate": None, "amount": gap,
+                                 "note": "this SE's invoice has no lines saved, so the line can't be shown: add the lines to the invoice",
+                                 "status": "No line details", "seExcess": round(ex, 2), "seAvailable": round(avail, 2)})
         per_doc.append({**base, "excess": {c: round(doc_ex[c], 2) for c in CURS},
                         "ses": [{"seId": i, "seNumber": s["seNumber"], "excess": s["excess"]} for i, s in se_ex.items()]})
 
@@ -113,9 +123,10 @@ def build(client_id=None, start: date | None = None, end: date | None = None, cu
     rows.sort(key=lambda r: (r["currency"], r["clientName"], r["docNumber"], r["seNumber"] or "", r["status"] != "Logged"))
     return {
         "asAt": today().isoformat(), "start": start.isoformat() if start else None, "end": end.isoformat() if end else None,
-        "totals": {c: {"excess": round(t["excess"], 2), "logged": round(t["logged"], 2), "lines": round(t["lines"], 2),
+        "totals": {c: {"excess": round(t["excess"], 2), "available": round(t["available"], 2), "used": round(t["used"], 2),
+                       "logged": round(t["logged"], 2), "lines": round(t["lines"], 2),
                        "notExplained": round(t["notExplained"], 2), "ses": len(t["ses"])}
-                   for c, t in totals.items() if t["excess"] > 0.005},
+                   for c, t in totals.items() if t["available"] > 1},
         "rows": rows, "documents": per_doc,
     }
 
@@ -135,7 +146,7 @@ COLUMNS = [
     ("invoiceNumber", "Invoice", 18), ("component", "Component", 32), ("reasonLabel", "Why", 22),
     ("unit", "Unit", 9), ("allowedQty", "Units on WCC", 12), ("billedQty", "Units on this SE", 13),
     ("excessQty", "Extra units", 11), ("currency", "Currency", 9), ("unitRate", "Rate", 14),
-    ("amount", "Excess", 16), ("status", "Status", 13), ("note", "Note", 34),
+    ("amount", "Excess", 16), ("seAvailable", "SE excess still free", 16), ("status", "Status", 13), ("note", "Note", 34),
 ]
 
 
@@ -152,7 +163,7 @@ def excel(data) -> bytes:
     for c in CURS:
         rows = [r for r in data["rows"] if r["currency"] == c]
         if rows:
-            sheets.append((f"{c} excess", f"{c} excess, line by line - {_period(data)}", COLUMNS, rows, ("amount",)))
+            sheets.append((f"{c} excess", f"{c} excess still available, line by line - {_period(data)}", COLUMNS, rows, ("amount",)))
     if not sheets:
         sheets.append(("Excess", "No excess", COLUMNS, [], ()))
     return build_workbook(sheets)
@@ -163,7 +174,7 @@ def pdf(data) -> bytes:
                      reference=("As at", kit.nice_date(data["asAt"])), subject="SE excess report")
     if not data["totals"]:
         rep.section("No excess", bookmark=False)
-        rep.note("No SE in this selection billed more than its WCC or pro forma allows.")
+        rep.note("No SE in this selection has excess left: none billed more than allowed, or it has all been used.")
         return rep.output()
     cols = [
         {"key": "where", "label": "SE / component", "span": 3, "bold": True},
@@ -174,11 +185,11 @@ def pdf(data) -> bytes:
     ]
     for c, t in sorted(data["totals"].items()):
         rep.tiles([
-            {"label": f"Excess ({c})", "value": kit.money(t["excess"], c), "span": 4, "lead": True, "tone": "warn",
-             "hint": f"{t['ses']} SE{'s' if t['ses'] != 1 else ''}"},
+            {"label": f"Available excess ({c})", "value": kit.money(t["available"], c), "span": 4, "lead": True,
+             "tone": "warn", "hint": f"{t['ses']} SE{'s' if t['ses'] != 1 else ''} · {kit.money(t['used'], c)} already used"},
             {"label": "Shown line by line", "value": kit.money(t["lines"], c), "span": 4,
              "hint": f"{kit.money(t['logged'], c)} logged with a reason"},
-            {"label": "Not explained by a line", "value": kit.money(t["notExplained"], c), "span": 4,
+            {"label": "Invoices without line details", "value": kit.money(t["notExplained"], c), "span": 4,
              "tone": "warn" if t["notExplained"] > 1 else None},
         ])
         by_doc = defaultdict(list)

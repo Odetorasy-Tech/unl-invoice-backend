@@ -46,7 +46,7 @@ CENT = Decimal("0.01")
 QTY = Decimal("0.0001")
 TOLERANCE = Decimal(1)  # money differences up to 1 (dollar / naira) are ignored
 REASONS = {"QTY": "More quantity than allowed", "RATE": "Higher rate than allowed",
-           "NOT_ON_DOC": "Not on the WCC", "OTHER": "Other"}
+           "NOT_ON_DOC": "Not on the WCC", "AMOUNT": "Billed more on the line", "OTHER": "Other"}
 
 
 def _d(v) -> Decimal:
@@ -147,24 +147,26 @@ def billed_lines(doc) -> tuple[list, list]:
                 base = {"seId": se.id, "seNumber": se.se_number, "invoiceNumber": inv.invoice_number}
                 if model is Invoice:
                     cur = inv.currency
-                    for li in [x or {} for x in (inv.line_items or [])]:
+                    for idx, li in enumerate([x or {} for x in (inv.line_items or [])]):
                         qty, rate = _d(li.get("qty")), _d(li.get("rate"))
-                        lines.append({**base, "description": li.get("description") or "", "unit": "", "currency": cur,
+                        lines.append({**base, "lineRef": f"INVOICE:{inv.id}:{idx}",
+                                      "description": li.get("description") or "", "unit": "", "currency": cur,
                                       "qty": qty, "rate": rate, "role": "",
                                       "amount": _m(li.get("amount") if li.get("amount") is not None else qty * rate)})
                     if _d(inv.service_charge) > 0:
-                        lines.append({**base, "description": "Markup / service charge", "unit": "", "currency": cur,
+                        lines.append({**base, "lineRef": f"INVOICE:{inv.id}:markup",
+                                      "description": "Markup / service charge", "unit": "", "currency": cur,
                                       "qty": Decimal(1), "rate": _m(inv.service_charge), "amount": _m(inv.service_charge),
                                       "role": "markup"})
                 # A location invoice is in ONE currency (a batch has a USD invoice and an NGN invoice), so
                 # its lines take the invoice's currency. Older lines can say USD on an NGN invoice.
                 elif inv.kind == "RIG_RATE":
                     for li in LocationInvoiceRateLine.objects.filter(location_invoice_id=inv.id).order_by("id"):
-                        lines.append({**base, "description": li.rate_name, "unit": "days", "currency": inv.currency or li.currency,
+                        lines.append({**base, "lineRef": f"RATE:{li.id}", "description": li.rate_name, "unit": "days", "currency": inv.currency or li.currency,
                                       "qty": _d(li.billable_days), "rate": _d(li.daily_rate), "amount": _m(li.amount), "role": ""})
                 else:
                     for li in LocationInvoiceCateringLine.objects.filter(location_invoice_id=inv.id).order_by("id"):
-                        lines.append({**base, "description": li.category, "unit": "", "currency": inv.currency or li.currency,
+                        lines.append({**base, "lineRef": f"CATERING:{li.id}", "description": li.category, "unit": "", "currency": inv.currency or li.currency,
                                       "qty": _d(li.quantity), "rate": _d(li.unit_price), "amount": _m(li.amount), "role": ""})
     order = {s.id: n for n, s in enumerate(ses)}
     lines.sort(key=lambda x: order.get(x["seId"], 0))
@@ -198,17 +200,37 @@ def _match(billed: dict, allowed: list[dict]):
         return markup[0]
     # a rate change is matched by description only when the rates are close (never $39.60 against N38,813)
     near = [a for a in same_cur if a["rate"] and billed["rate"] and Decimal("0.5") <= billed["rate"] / a["rate"] <= Decimal("2")]
-    best = max(near, key=likeness, default=None)
+    # lines priced as one amount (no rate, or 1 x the amount on both): the same line by description,
+    # whatever the amount (5 million on the WCC, 6 million on the invoice)
+    lump = [a for a in same_cur if not a["rate"] or (a["qty"] == 1 and billed["qty"] == 1)]
+    best = max(near + [a for a in lump if a not in near], key=likeness, default=None)
     return best if best is not None and likeness(best) >= 0.85 else None
+
+
+def line_links(doc) -> dict:
+    """{line_ref: doc line key ("" = not on the doc)} chosen by people for this WCC / PFI."""
+    from api.models import InvoiceLineLink
+
+    return dict(InvoiceLineLink.objects.filter(doc_kind=doc.kind, doc_id=doc.id).values_list("line_ref", "doc_line_key"))
 
 
 def compare(doc) -> dict:
     allowed = doc_lines(doc)
     ses, billed = billed_lines(doc)
+    by_key = {a["key"]: a for a in allowed}
+    links = line_links(doc)
     on_line = defaultdict(list)
     unmatched = []
     for b in billed:
-        a = _match(b, allowed)
+        ref = b.get("lineRef")
+        if ref in links:  # a person said which line this is
+            a = by_key.get(links[ref]) if links[ref] else None
+            b["linkedByHand"] = True
+            if a is not None and a["currency"] != b["currency"]:
+                a = None  # an invoice line can only bill a WCC line in its own currency
+        else:
+            a = _match(b, allowed)
+        b["matchedKey"] = a["key"] if a else ""
         (on_line[a["key"]] if a else unmatched).append(b)
 
     rows, suggestions = [], []
@@ -255,8 +277,29 @@ def compare(doc) -> dict:
             if over_rate > 0:
                 amount = _m(b["qty"] * over_rate)
                 if amount > TOLERANCE:
-                    suggestions.append(_suggest(doc, a, b, "RATE", b["qty"], over_rate, amount,
-                                                note=f"billed at {_q(b['rate'])} instead of {_q(a['rate'])}"))
+                    lump = a["qty"] == 1 and b["qty"] == 1  # one amount on the line: billed more on it
+                    suggestions.append(_suggest(doc, a, b, "AMOUNT" if lump else "RATE", None if lump else b["qty"],
+                                                None if lump else over_rate, amount,
+                                                note=(f"billed {_q(b['amount'])} on this line against {_q(a['amount'])} on the {doc.kind}"
+                                                      if lump else f"billed at {_q(b['rate'])} instead of {_q(a['rate'])}")))
+        # Every line billed above the WCC is explained ON THAT LINE: units above the WCC first, and
+        # whatever the units don't cover (a line billed by amount, e.g. 6 million against 5 million)
+        # as "billed more on the line", on the SE whose invoice went past the line's value.
+        if a["role"] != "markup" and got and diff > TOLERANCE:
+            shown = sum((_d(x["amount"]) for x in suggestions
+                         if x["wccLineId"] == a["wccLineId"] and x["currency"] == a["currency"]
+                         and x["docId"] == doc.id and x["reason"] in ("QTY", "RATE", "AMOUNT")
+                         and (a["wccLineId"] is not None or x["component"] == a["description"])), ZERO)
+            rest = _m(diff - shown)
+            if rest > TOLERANCE:
+                spent, past = ZERO, got[-1]
+                for b in got:  # the SE whose invoice takes the line past its value
+                    spent += b["amount"]
+                    if spent > a["amount"] + TOLERANCE:
+                        past = b
+                        break
+                suggestions.append(_suggest(doc, a, past, "AMOUNT", None, None, rest,
+                                            note=f"billed {_q(billed_amount)} on this line against {_q(a['amount'])} on the {doc.kind}"))
         rows.append({
             "key": a["key"], "wccLineId": a["wccLineId"], "description": a["description"], "unit": a["unit"],
             "currency": a["currency"], "allowedQty": _f(a["qty"]), "allowedRate": _f(a["rate"]),
@@ -269,12 +312,62 @@ def compare(doc) -> dict:
                                     note=f"billed on {b['invoiceNumber']}, no matching {doc.kind} line"))
     return {
         "lines": rows,
-        "notOnDoc": [{"seId": b["seId"], "seNumber": b["seNumber"], "invoiceNumber": b["invoiceNumber"],
+        "notOnDoc": [{"lineRef": b.get("lineRef"), "byHand": bool(b.get("linkedByHand")),
+                      "seId": b["seId"], "seNumber": b["seNumber"], "invoiceNumber": b["invoiceNumber"],
                       "description": b["description"], "unit": b["unit"], "currency": b["currency"], "qty": _f(b["qty"]),
                       "rate": _f(b["rate"]), "amount": _f(b["amount"])} for b in unmatched],
         "suggestions": suggestions,
         "ses": [{"id": s.id, "seNumber": s.se_number} for s in ses],
+        # every invoice line, which WCC / PFI line it is counted on, and whether a person chose that
+        "invoiceLines": [{"lineRef": b.get("lineRef"), "seId": b["seId"], "seNumber": b["seNumber"],
+                          "invoiceNumber": b["invoiceNumber"], "description": b["description"], "currency": b["currency"],
+                          "qty": _f(b["qty"]), "rate": _f(b["rate"]), "amount": _f(b["amount"]),
+                          "matchedKey": b.get("matchedKey", ""), "byHand": bool(b.get("linkedByHand"))}
+                         for b in billed],
+        "docLines": [{"key": a["key"], "description": a["description"], "currency": a["currency"],
+                      "rate": _f(a["rate"]), "qty": _f(a["qty"])} for a in allowed],
     }
+
+
+def line_excess(doc) -> dict | None:
+    """
+    {"excess": {se_id: {currency: Decimal}}, "hasLines": {(se_id, currency)}}: each SE's excess, added up line by line (what it billed above the
+    WCC / PFI on each line, plus lines billed that are not on it). None when the document has no
+    lines to compare (then the totals decide). Lines billed below the WCC do not cancel another
+    line's excess: the short line is simply still to be billed.
+    """
+    if not doc_lines(doc):
+        return None
+    cmp_ = compare(doc)
+    out = defaultdict(lambda: {"USD": ZERO, "NGN": ZERO})
+    for x in cmp_["suggestions"]:
+        out[x["seId"]][x["currency"]] += _d(x["amount"])
+    has_lines = {(b["seId"], r["currency"]) for r in cmp_["lines"] for b in r["billedBy"]}
+    has_lines |= {(b["seId"], b["currency"]) for b in cmp_["notOnDoc"]}
+    return {"excess": out, "hasLines": has_lines}
+
+
+def set_line_link(doc, line_ref: str, doc_line_key, user=None) -> None:
+    """doc_line_key: a WCC / PFI line key, "" = not on the document, None = back to automatic."""
+    from api.models import InvoiceLineLink
+
+    _, billed = billed_lines(doc)
+    line = next((b for b in billed if b.get("lineRef") == line_ref), None)
+    if line is None:
+        raise ApiError("That invoice line is not on an SE of this document.", 400)
+    if doc_line_key is None:
+        InvoiceLineLink.objects.filter(doc_kind=doc.kind, doc_id=doc.id, line_ref=line_ref).delete()
+        return
+    if doc_line_key:
+        target = next((a for a in doc_lines(doc) if a["key"] == doc_line_key), None)
+        if target is None:
+            raise ApiError(f"That line is not on this {doc.kind}.", 400)
+        if target["currency"] != line["currency"]:
+            raise ApiError(f"This is a {line['currency']} invoice line: pick a {line['currency']} line of the {doc.kind}.", 400)
+    InvoiceLineLink.objects.update_or_create(
+        doc_kind=doc.kind, doc_id=doc.id, line_ref=line_ref,
+        defaults={"doc_line_key": doc_line_key, "set_by_user_id": str(getattr(user, "id", "") or "")},
+    )
 
 
 def _q(v) -> str:

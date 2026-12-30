@@ -223,7 +223,7 @@ class ExcessItemBody(serializers.Serializer):
     seId = serializers.IntegerField()
     wccLineId = serializers.IntegerField(required=False, allow_null=True)
     component = serializers.CharField(max_length=500)
-    reason = serializers.ChoiceField(choices=["QTY", "RATE", "NOT_ON_DOC", "OTHER"], required=False, default="OTHER")
+    reason = serializers.ChoiceField(choices=["QTY", "RATE", "NOT_ON_DOC", "AMOUNT", "OTHER"], required=False, default="OTHER")
     currency = serializers.ChoiceField(choices=["USD", "NGN"])
     unit = serializers.CharField(max_length=40, required=False, allow_blank=True, default="")
     allowedQty = serializers.DecimalField(max_digits=14, decimal_places=4, required=False, allow_null=True)
@@ -260,3 +260,20 @@ def excess_item(request, item_id):
         return Response({"removed": True})
     x = excess_lines.save_item(doc, parse(ExcessItemBody, request.data), request.user, item=x)
     return Response(excess_lines.item_json(x))
+
+
+class LineLinkBody(serializers.Serializer):
+    lineRef = serializers.CharField(max_length=60)
+    # a WCC / PFI line key; "" = not on the document; null = let the app match it again
+    docLineKey = serializers.CharField(max_length=40, allow_blank=True, allow_null=True)
+
+
+@api_view(["PUT"])
+def line_link(request, kind, doc_id):
+    """Says which WCC / PFI line an invoice line bills. Returns the new breakdown."""
+    from api.lib import excess_lines
+
+    b = parse(LineLinkBody, request.data)
+    doc = rc.get_doc(_kind(kind), doc_id)
+    excess_lines.set_line_link(doc, b["lineRef"], b["docLineKey"], user=request.user)
+    return Response(excess_lines.breakdown(rc.get_doc(_kind(kind), doc_id)))
