@@ -72,6 +72,14 @@ def _header_values(data):
     for key, attname in HEADER_FIELDS.items():
         if key in data and attname not in COMPUTED_HEADER_FIELDS:
             value = data[key]
+            if attname.endswith("_id") and value not in (None, ""):
+                # links (client, location...) must be whole numbers: a bad one is a 400, not a crash
+                try:
+                    value = int(value)
+                except (TypeError, ValueError):
+                    raise ApiError(f"{key} must be a number.", 400) from None
+            elif attname.endswith("_id"):
+                value = None
             out[attname] = _num_or_none(value) if attname in NUMERIC_HEADER_FIELDS else value
     return out
 

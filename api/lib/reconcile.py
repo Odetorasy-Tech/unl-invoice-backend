@@ -18,6 +18,10 @@ Own SEs (automatic)
 
 Excess (by hand)
   Available excess of an SE = its excess - what is already used (active EXCESS rows).
+  Covering another document in a currency takes the SE's excess in THAT currency first; the rest
+  comes from its other currency at the agreed rate (the location's rate, else the WCC's saved rate),
+  and that part stays deducted from the other currency (use_excess_auto, settle). An SE's excess
+  never fills its own document's shortfall in the other currency: SE units differ, rates do not.
   It can cover another doc of the SAME kind only: WCC excess -> WCC, PFI excess -> PFI.
   Each use is a SeCoverage row naming the source SE (so its own doc too) and the receiving
   doc. Reversing keeps the row. Excess is never used twice (rows are checked under a lock).
@@ -178,6 +182,7 @@ class Doc:
             self.number = obj.wcc_number or f"WCC {obj.id}"
             self.needed = wcc_currency.allocation(obj)
             self.rate = rate_for(obj, locations)
+            self.excess_rate = excess_rate_for(obj, locations)
             # A WCC priced in ONE currency and split for payment needs the rate: an SE paid in the other
             # currency covers it at that rate. A WCC priced in BOTH currencies (lines in USD and lines in
             # NGN) does not: each currency stands alone, so each has its own excess.
@@ -192,6 +197,7 @@ class Doc:
                 cur, value = pfi_value(p)
                 self.needed[cur] += value
             self.rate = None
+            self.excess_rate = None
             self.cross_fill = False
             self.raised = obj.invoice_date
             self.title = getattr(obj, "rig_well_name", "") or getattr(obj, "period", "") or ""
@@ -247,6 +253,16 @@ def rate_for(w, locations=None) -> Decimal | None:
     loc = locations.get(w.location_id) if locations is not None else (
         Location.objects.filter(id=w.location_id).first() if w.location_id else None)
     return Decimal(loc.exchange_rate) if loc and loc.exchange_rate else None
+
+
+def excess_rate_for(w, locations=None) -> Decimal | None:
+    """The agreed rate (naira per dollar) for moving excess between currencies: the WCC's location's
+    rate, else the rate saved on the WCC."""
+    loc = locations.get(w.location_id) if locations is not None else (
+        Location.objects.filter(id=w.location_id).first() if w.location_id else None)
+    if loc and loc.exchange_rate:
+        return Decimal(loc.exchange_rate)
+    return Decimal(w.fx_rate) if w.fx_rate else None
 
 
 def _rate_problem(doc) -> str:
@@ -328,6 +344,7 @@ def compute(docs: list) -> dict:
                 received[a.currency] += a.amount
             se_views = []
             excess_total, used_total = _zero(), _zero()
+            cross_all = []
             for s in own:
                 p = alloc["perSe"][s.id]
                 used = _zero()
@@ -337,6 +354,11 @@ def compute(docs: list) -> dict:
                 for c in CURRENCIES:
                     excess_total[c] += p["excess"][c]
                     used_total[c] += used[c]
+                st_se = settle(p["excess"], used, d.excess_rate)
+                cross = [f"{r.se_currency} {r.se_amount:,.2f} of this excess covered {r.wcc_currency} {r.wcc_amount:,.2f}"
+                         f" at {r.fx_rate:,.2f} (its {r.wcc_currency} excess had run out)."
+                         for r in uses if r.se_currency != r.wcc_currency and r.fx_rate]
+                cross_all.extend(cross)
                 se_invs = invs.get(s.se_number, [])
                 se_views.append({
                     "id": s.id, "seNumber": s.se_number,
@@ -350,10 +372,14 @@ def compute(docs: list) -> dict:
                     "allocated": _f1(p["allocated"]),
                     "excess": _f1(p["excess"]),
                     "excessUsed": _f1(used),
-                    "excessAvailable": _f1({c: max(p["excess"][c] - used[c], ZERO) for c in CURRENCIES}),
+                    "excessAvailable": _f1(st_se["available"]),
+                    "excessCoveredOther": _f1(st_se["fromOther"]),
+                    "excessOverUsed": _f1(st_se["overUsed"]),
+                    "excessFlags": cross + _flags(st_se, d.excess_rate),
                 })
             for a in legacy_out.get(d.id, []):  # excess moved WCC-to-WCC before SE-level tracking
                 used_total[a.currency] += a.amount
+            st_doc = settle(excess_total, used_total, d.excess_rate)
             own_covered = alloc["covered"]
             outstanding = {c: max(_q(d.needed[c]) - own_covered[c] - received[c], ZERO) for c in CURRENCIES}
             for c in CURRENCIES:
@@ -378,11 +404,53 @@ def compute(docs: list) -> dict:
                 "outstanding": _f1(outstanding),
                 "excessGenerated": _f1(excess_total),
                 "excessUtilised": _f1(used_total),
-                "availableExcess": _f1({c: max(excess_total[c] - used_total[c], ZERO) for c in CURRENCIES}),
+                "availableExcess": _f1(st_doc["available"]),
+                "excessCoveredOther": _f1(st_doc["fromOther"]),
+                "excessOverUsed": _f1(st_doc["overUsed"]),
+                "excessFlags": cross_all + _flags(st_doc, d.excess_rate),
+                "excessRate": float(d.excess_rate) if d.excess_rate else None,
                 "seCount": len(own),
                 "notInvoiced": sum(1 for s in own if not any(own_inv[s.id][c] for c in CURRENCIES)),
                 "ses": se_views,
             }
+    return out
+
+
+def settle(excess: dict, used: dict, rate) -> dict:
+    """
+    What is left after the uses, per currency. A use takes its own currency first; any part of it
+    beyond that currency's excess (old records, or excess that went down later) is taken from the
+    other currency at the agreed rate. What still cannot be covered is "over-used" and flagged.
+    """
+    free = {c: _q(excess.get(c)) - _q(used.get(c)) for c in CURRENCIES}
+    from_other, over = _zero(), _zero()
+    for c in CURRENCIES:
+        if free[c] >= -TOLERANCE:
+            continue
+        short = -free[c]
+        free[c] = ZERO
+        other = "NGN" if c == "USD" else "USD"
+        if rate and free[other] > 0:
+            need = convert(short, c, other, rate)
+            take = min(need, free[other])
+            free[other] -= take
+            from_other[other] += take
+            short = ZERO if take == need else short - convert(take, other, c, rate)
+        if short > TOLERANCE:
+            over[c] += short
+    return {"available": {c: max(free[c], ZERO) for c in CURRENCIES}, "fromOther": from_other, "overUsed": over}
+
+
+def _flags(settled, rate) -> list:
+    out = []
+    for c in CURRENCIES:
+        if settled["fromOther"][c] > TOLERANCE:
+            other = "NGN" if c == "USD" else "USD"
+            out.append(f"{c} {settled['fromOther'][c]:,.2f} of this excess was used to cover {other}"
+                       f" (at {rate:,.2f} naira per dollar).")
+        if settled["overUsed"][c] > TOLERANCE:
+            out.append(f"Over-used by {c} {settled['overUsed'][c]:,.2f}: more excess was used than there is."
+                       " Check the moves below and reverse the wrong one.")
     return out
 
 
@@ -506,6 +574,85 @@ def use_excess(se, target: Doc, *, se_currency, target_currency, amount, note=""
         log(se.id, "EXCESS_USED", f"{se_currency} {amount:,.2f} of excess covered {target.kind} {target.number}"
             f" ({target_currency} {target_amount:,.2f})", user)
         return row
+
+
+def plan_use(se, target: Doc, target_currency: str, amount) -> dict:
+    """
+    How `amount` (in target_currency, what the other document needs) is taken from the SE's excess:
+    the same currency first, then the rest from the other currency at the agreed rate.
+    Returns {"parts": [(se_currency, se_amount, target_amount, rate)], "rate": ...} or raises.
+    """
+    if target_currency not in CURRENCIES:
+        raise ApiError("Currency must be USD or NGN.", 400)
+    amount = _q(amount)
+    if amount <= 0:
+        raise ApiError("Enter an amount above zero.", 400)
+    source_kind = "WCC" if se.wcc_id else "PFI" if se.pfi_id else None
+    if not source_kind:
+        raise ApiError(f"SE {se.se_number} is not linked to the WCC or PFI it was issued against. Link it first.", 400)
+    if source_kind != target.kind:
+        raise ApiError(f"Excess from a {source_kind} can only cover another {source_kind}, not a {target.kind}.", 400)
+    own_id = se.wcc_id if source_kind == "WCC" else se.pfi_id
+    if own_id == target.id:
+        raise ApiError("That is the SE's own document: its SEs count against it by themselves.", 400)
+    source = get_doc(source_kind, own_id)
+    sv = compute([source])[(source.kind, source.id)]
+    mine = next(x for x in sv["ses"] if x["id"] == se.id)
+    # never more than the SE has free, nor more than its document has free (older moves count there)
+    free = {c: min(_q(mine["excessAvailable"][c]), _q(sv["availableExcess"][c])) for c in CURRENCIES}
+    tv = compute([target])[(target.kind, target.id)]
+    need = _q(tv["outstanding"][target_currency])
+    if need <= 0:
+        raise ApiError(f"{target.number} is already fully covered in {target_currency}.", 400)
+    if amount > need + CENT:
+        raise ApiError(f"{target.number} only needs {target_currency} {need:,.2f} more.", 400)
+    other = "NGN" if target_currency == "USD" else "USD"
+    same = min(free[target_currency], amount)
+    parts = []
+    if same > 0:
+        parts.append((target_currency, same, same, None))
+    rest = amount - same
+    rate = None
+    if rest > CENT:
+        rate = target.excess_rate or source.excess_rate
+        if free[other] <= 0:
+            raise ApiError(f"SE {se.se_number} has only {target_currency} {free[target_currency]:,.2f} of excess"
+                           f" and no {other} excess left.", 400)
+        if not rate:
+            raise ApiError(f"SE {se.se_number} has only {target_currency} {free[target_currency]:,.2f} of excess."
+                           f" Its {other} excess can't cover the rest: no agreed rate. {_rate_problem(target)}", 400)
+        take = convert(rest, target_currency, other, rate)
+        if take > free[other] + CENT:
+            can = free[target_currency] + convert(free[other], other, target_currency, rate)
+            raise ApiError(f"SE {se.se_number} can cover at most {target_currency} {can:,.2f}"
+                           f" ({target_currency} {free[target_currency]:,.2f} + {other} {free[other]:,.2f}"
+                           f" at {rate:,.2f}).", 400)
+        parts.append((other, take, _q(rest), rate))
+    return {"parts": parts, "rate": rate, "free": free, "need": need}
+
+
+def use_excess_auto(se, target: Doc, *, target_currency, amount, note="", user=None) -> list:
+    """Covers `amount` of `target` (target_currency): this SE's same-currency excess first, then the
+    other currency at the agreed rate. Each part is logged (SeCoverage) and stays deducted from the SE."""
+    with transaction.atomic():
+        ServiceEntry.objects.select_for_update().filter(id=se.id).first()  # one use at a time per SE
+        plan = plan_use(se, target, target_currency, amount)
+        rows = []
+        for se_cur, se_amt, tgt_amt, rate in plan["parts"]:
+            cross = se_cur != target_currency
+            row = SeCoverage.objects.create(
+                se_id=se.id, target_kind=target.kind,
+                wcc_id=target.id if target.kind == "WCC" else None, pfi_id=target.id if target.kind == "PFI" else None,
+                kind="EXCESS", se_currency=se_cur, se_amount=se_amt, wcc_currency=target_currency,
+                wcc_amount=tgt_amt, fx_rate=rate,
+                note=((note or "") + (f" [paid from {se_cur} at {rate:,.2f}: the {target_currency} excess "
+                                      "had run out]" if cross else "")).strip(),
+                created_by_user_id=str(getattr(user, "id", "") or ""),
+            )
+            log(se.id, "EXCESS_USED", f"{se_cur} {se_amt:,.2f} of excess covered {target.kind} {target.number}"
+                f" ({target_currency} {tgt_amt:,.2f}{f' at {rate:,.2f}' if cross else ''})", user)
+            rows.append(row)
+        return rows
 
 
 def reverse(coverage: SeCoverage, user=None, reason=""):

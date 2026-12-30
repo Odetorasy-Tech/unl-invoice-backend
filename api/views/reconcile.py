@@ -150,19 +150,28 @@ class UseBody(serializers.Serializer):
     seId = serializers.IntegerField()
     targetKind = serializers.ChoiceField(choices=list(rc.KINDS))
     targetId = serializers.IntegerField()
-    seCurrency = serializers.ChoiceField(choices=["USD", "NGN"])
     targetCurrency = serializers.ChoiceField(choices=["USD", "NGN"])
-    amount = serializers.DecimalField(max_digits=20, decimal_places=2)
+    amount = serializers.DecimalField(max_digits=20, decimal_places=2)  # in targetCurrency: what it covers
     note = serializers.CharField(required=False, allow_blank=True, default="")
+    dryRun = serializers.BooleanField(required=False, default=False)  # only show how it would be taken
 
 
 @api_view(["POST"])
 def use_excess(request):
+    """Covers `amount` of the target in targetCurrency: the SE's same-currency excess first, then the
+    other currency at the agreed rate. dryRun: return the split without saving."""
     b = parse(UseBody, request.data)
-    row = rc.use_excess(_se(b["seId"]), rc.get_doc(b["targetKind"], b["targetId"]), se_currency=b["seCurrency"],
-                        target_currency=b["targetCurrency"], amount=b["amount"], note=b.get("note", ""),
-                        user=request.user)
-    return Response(rc.coverage_json(row), status=201)
+    se, target = _se(b["seId"]), rc.get_doc(b["targetKind"], b["targetId"])
+    if b.get("dryRun"):
+        plan = rc.plan_use(se, target, b["targetCurrency"], b["amount"])
+        return Response({
+            "parts": [{"seCurrency": c, "seAmount": float(a), "targetAmount": float(t), "fxRate": float(r) if r else None}
+                      for c, a, t, r in plan["parts"]],
+            "free": {c: float(v) for c, v in plan["free"].items()}, "need": float(plan["need"]),
+        })
+    rows = rc.use_excess_auto(se, target, target_currency=b["targetCurrency"], amount=b["amount"],
+                              note=b.get("note", ""), user=request.user)
+    return Response([rc.coverage_json(r) for r in rows], status=201)
 
 
 class ReverseBody(serializers.Serializer):
