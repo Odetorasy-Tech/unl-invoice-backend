@@ -166,7 +166,7 @@ def _kpis(columns, rows, money_keys):
     """Key figures for the top of the sheet, worked out from the rows (total rows left out)."""
     keys = [k for k, _, _ in columns]
     head = {k: h for k, h, _ in columns}
-    data = [r for r in rows if not r.get("_bold")]
+    data = [r for r in rows if not r.get("_bold") and not r.get("_group")]
     out = [{"label": "Rows", "value": len(data), "fmt": "#,##0"}]
     money = [k for k in keys if k in money_keys]
     if not money:
@@ -268,6 +268,15 @@ def _write_sheet(ws, title, columns, rows, money_keys):
     first = HEAD_ROW + 1
     for j, r in enumerate(rows):
         rn = first + j
+        if r.get("_group"):  # a heading row across the table: the document the rows below belong to
+            ws.merge_cells(start_row=rn, start_column=1, end_row=rn, end_column=n)
+            c = ws.cell(rn, 1, str(r["_group"]))
+            c.font = Font(name=FONT, bold=True, size=11, color=INK)
+            c.fill = _fill(WASH)
+            c.alignment = Alignment(vertical="center", indent=1)
+            c.border = Border(top=ink_rule, bottom=thin)
+            ws.row_dimensions[rn].height = 22
+            continue
         total = bool(r.get("_bold"))
         for i, (key, _, _) in enumerate(columns, start=1):
             c = ws.cell(rn, i, _value(r.get(key)))
@@ -305,7 +314,7 @@ def _write_sheet(ws, title, columns, rows, money_keys):
             ws.conditional_formatting.add(f"{col}{first}:{col}{end}", CellIsRule(
                 operator="greaterThan", formula=["0"], font=Font(name=FONT, color=RED, bold=True)))
         main = next((k for k in MAIN_AMOUNT if k in keys and k in money_keys), None)
-        data_rows = [r for r in rows if not r.get("_bold")]
+        data_rows = [r for r in rows if not r.get("_bold") and not r.get("_group")]
         if main and len(data_rows) > 1:
             col = get_column_letter(keys.index(main) + 1)
             ws.conditional_formatting.add(f"{col}{first}:{col}{first + len(data_rows) - 1}", DataBarRule(

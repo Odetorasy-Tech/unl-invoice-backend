@@ -159,7 +159,7 @@ def se_rows(location_id=None, client_id=None) -> list:
             c = clients.get(d.client_id)
             rows.append({
                 "seNumber": s["seNumber"], "clientCode": c.code if c else "", "issuedAgainst": d.kind,
-                "docNumber": d.number, "location": loc, "received": s["received"], "invoicedOn": s["invoicedOn"],
+                "docNumber": d.number, "docLabel": doc_label(d), "location": loc, "received": s["received"], "invoicedOn": s["invoicedOn"],
                 "invoices": ", ".join(i["invoiceNumber"] for i in s["invoices"]),
                 **{f"{k}{cur}": s[k][cur] for k in ("value", "invoicedValue", "allocated", "excess", "excessUsed",
                                                      "excessAvailable") for cur in ("USD", "NGN")},
@@ -176,14 +176,45 @@ def se_rows(location_id=None, client_id=None) -> list:
                          "received": s.se_date.isoformat() if s.se_date else None,
                          "invoices": ", ".join(i["invoiceNumber"] for i in invs.get(s.se_number, [])),
                          "docStatus": "Link it to its WCC or PFI"})
-    rows.sort(key=lambda r: (r.get("clientCode") or "", r.get("docNumber") or "", r["seNumber"]))
+    rows.sort(key=lambda r: (r.get("clientCode") or "", r.get("issuedAgainst") == "Not linked",
+                             r.get("docLabel") or "", r.get("docNumber") or "", r["seNumber"]))
+    for r in rows:
+        if r.get("issuedAgainst") == "Not linked":
+            r["docLabel"] = "SEs not linked to a WCC or PFI yet"
     return rows
+
+
+def doc_label(d) -> str:
+    """How a document is named in reports. Clients don't use our internal WCC numbers, so a WCC is
+    named by its job description; a PFI by its number (the client has the pro forma)."""
+    if d.kind == "WCC":
+        return (d.title or "").strip() or "WCC (no job description)"
+    return f"PFI {d.number}" + (f" - {d.title}" if d.title else "")
+
+
+def grouped(rows, label_key="docLabel", heading=None) -> list:
+    """Rows under a bold heading per document (rows arrive sorted by document)."""
+    out, last = [], object()
+    for r in rows:
+        label = r.get(label_key)
+        if label != last:
+            last = label
+            if label:
+                out.append({"_group": heading(r) if heading else label})
+        out.append(r)
+    return out
+
+
+def _se_heading(r) -> str:
+    if r.get("issuedAgainst") == "WCC":
+        return f"WCC: {r['docLabel']}" + (f"   ({r['location']})" if r.get("location") else "")
+    return r["docLabel"]
 
 
 SE_MONEY = [f"{k}{c}" for k in ("value", "invoicedValue", "allocated", "excess", "excessUsed", "excessAvailable")
             for c in ("USD", "NGN")]
 SE_COLUMNS = [("seNumber", "SE", 14), ("clientCode", "Client", 10), ("issuedAgainst", "Issued against", 11),
-              ("docNumber", "WCC / PFI", 20), ("location", "Location", 18), ("received", "SE date", 12),
+              ("location", "Location", 18), ("received", "SE date", 12),
               ("invoicedOn", "Invoiced", 12), ("invoices", "Invoices", 26),
               ("valueUSD", "SE value USD", 15), ("valueNGN", "SE value NGN", 17),
               ("invoicedValueUSD", "Invoiced USD", 15), ("invoicedValueNGN", "Invoiced NGN", 17),
@@ -197,13 +228,13 @@ SE_COLUMNS = [("seNumber", "SE", 14), ("clientCode", "Client", 10), ("issuedAgai
 def se_report_xlsx(location_id=None, client_id=None) -> bytes:
     loc = Location.objects.filter(id=location_id).first() if location_id else None
     title = f"SE report - {loc.name if loc else 'all locations'}"
-    return build_workbook([("SEs", title, SE_COLUMNS, se_rows(location_id, client_id), SE_MONEY)])
+    return build_workbook([("SEs", title, SE_COLUMNS, grouped(se_rows(location_id, client_id), heading=_se_heading), SE_MONEY)])
 
 
 # ---------------------------------------------------------------- location report
 
 
-WCC_COLUMNS = [("wccNumber", "WCC", 20), ("date", "Date", 12), ("description", "Description", 36),
+WCC_COLUMNS = [("description", "WCC (job description)", 44), ("date", "Date", 12),
                ("valueUSD", "Value USD", 15), ("valueNGN", "Value NGN", 17),
                ("outstandingUSD", "Still to cover USD", 15), ("outstandingNGN", "Still to cover NGN", 17),
                ("status", "Status", 20)]
@@ -218,7 +249,7 @@ def location_report_xlsx(location_id: int, as_at: date) -> bytes:
     for w in wccs:
         v = views[("WCC", w.id)]
         wcc_rows.append({"wccNumber": w.wcc_number, "date": w.created_at.date().isoformat() if w.created_at else None,
-                         "description": w.job_description or w.well_name or "",
+                         "description": reconcile.wcc_title(w) or w.well_name or "WCC (no job description)",
                          "valueUSD": v["originalValue"]["USD"], "valueNGN": v["originalValue"]["NGN"],
                          "outstandingUSD": v["outstanding"]["USD"], "outstandingNGN": v["outstanding"]["NGN"],
                          "status": v["statusLabel"]})
@@ -244,5 +275,5 @@ def location_report_xlsx(location_id: int, as_at: date) -> bytes:
         ("WCCs", f"{title} - WCCs", WCC_COLUMNS, wcc_rows, ("valueUSD", "valueNGN", "outstandingUSD", "outstandingNGN")),
         ("Location invoices", f"{title} - location invoices", inv_columns, all_inv, ("amount", "received", "outstanding")),
         ("Owed", f"{title} - owed, by age", DETAIL_COLUMNS, inv_rows, ("amount", "received", "outstanding")),
-        ("SEs", f"{title} - SEs", SE_COLUMNS, se_rows(location_id), SE_MONEY),
+        ("SEs", f"{title} - SEs", SE_COLUMNS, grouped(se_rows(location_id), heading=_se_heading), SE_MONEY),
     ])

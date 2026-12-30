@@ -14,6 +14,7 @@ Filters: client, SE date range, currency.
 from collections import defaultdict
 from datetime import date
 
+from api.reports.distribution import doc_label, grouped
 from api.lib import excess_lines as xl
 from api.lib import reconcile as rc
 from api.lib.tracking import _clients, today
@@ -67,7 +68,7 @@ def build(client_id=None, start: date | None = None, end: date | None = None, cu
         b = xl.breakdown(d)
         client = clients.get(d.client_id)
         base = {"clientName": client.name if client else "", "clientCode": client.code if client else "",
-                "docKind": d.kind, "docId": d.id, "docNumber": d.number, "docTitle": d.title,
+                "docKind": d.kind, "docId": d.id, "docNumber": d.number, "docTitle": d.title, "docLabel": doc_label(d),
                 "link": f"/reconcile?kind={d.kind}&id={d.id}"}
         logged_keys = set()
         by_se_cur = defaultdict(float)
@@ -120,7 +121,7 @@ def build(client_id=None, start: date | None = None, end: date | None = None, cu
             t["lines"] += r["amount"]
         else:
             t["notExplained"] += r["amount"]
-    rows.sort(key=lambda r: (r["currency"], r["clientName"], r["docNumber"], r["seNumber"] or "", r["status"] != "Logged"))
+    rows.sort(key=lambda r: (r["currency"], r["clientName"], r["docLabel"], r["docNumber"], r["seNumber"] or "", r["status"] != "Logged"))
     return {
         "asAt": today().isoformat(), "start": start.isoformat() if start else None, "end": end.isoformat() if end else None,
         "totals": {c: {"excess": round(t["excess"], 2), "available": round(t["available"], 2), "used": round(t["used"], 2),
@@ -142,7 +143,7 @@ def _line(x) -> dict:
 # ---------------------------------------------------------------- downloads
 
 COLUMNS = [
-    ("clientName", "Client", 24), ("docNumber", "WCC / PFI", 18), ("seNumber", "SE", 16),
+    ("clientName", "Client", 24), ("seNumber", "SE", 16),
     ("invoiceNumber", "Invoice", 18), ("component", "Component", 32), ("reasonLabel", "Why", 22),
     ("unit", "Unit", 9), ("allowedQty", "Units on WCC", 12), ("billedQty", "Units on this SE", 13),
     ("excessQty", "Extra units", 11), ("currency", "Currency", 9), ("unitRate", "Rate", 14),
@@ -163,7 +164,9 @@ def excel(data) -> bytes:
     for c in CURS:
         rows = [r for r in data["rows"] if r["currency"] == c]
         if rows:
-            sheets.append((f"{c} excess", f"{c} excess still available, line by line - {_period(data)}", COLUMNS, rows, ("amount",)))
+            sheets.append((f"{c} excess", f"{c} excess still available, line by line - {_period(data)}", COLUMNS,
+                           grouped(rows, heading=lambda r: (f"WCC: {r['docLabel']}" if r["docKind"] == "WCC" else r["docLabel"])
+                                   + f"   ({r['clientName']})"), ("amount",)))
     if not sheets:
         sheets.append(("Excess", "No excess", COLUMNS, [], ()))
     return build_workbook(sheets)
@@ -195,9 +198,10 @@ def pdf(data) -> bytes:
         by_doc = defaultdict(list)
         for r in data["rows"]:
             if r["currency"] == c:
-                by_doc[(r["clientName"], r["docNumber"], r["docTitle"])].append(r)
-        for (client, number, title), rs in by_doc.items():
-            rep.section(f"{number} ({c})", f"{client}{' - ' + title if title else ''}")
+                by_doc[(r["clientName"], r["docKind"], r["docLabel"], r["docNumber"])].append(r)
+        for (client, kind, label, _number), rs in by_doc.items():
+            # the job description is the heading; the note says it is a WCC (our internal number is left out)
+            rep.section(label, f"{'WCC' if kind == 'WCC' else 'Pro forma'} · {client} · {c}")
             out = []
             for r in rs:
                 units = "" if r["allowedQty"] is None else f"{_n(r['allowedQty'])} / {_n(r['billedQty'])}"
