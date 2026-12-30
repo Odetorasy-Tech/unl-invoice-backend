@@ -265,6 +265,7 @@ def compare(doc) -> dict:
         for b in got:
             if a["role"] == "markup":
                 per_se.append({"seId": b["seId"], "seNumber": b["seNumber"], "invoiceNumber": b["invoiceNumber"],
+                               "lineRef": b.get("lineRef"), "byHand": bool(b.get("linkedByHand")), "description": b["description"],
                                "qty": _f(b["qty"]), "rate": _f(b["rate"]), "amount": _f(b["amount"]), "extraQty": 0.0})
         for b in got_iter:
             use = min(b["qty"], max(left_qty, ZERO))
@@ -272,6 +273,7 @@ def compare(doc) -> dict:
             over_qty = b["qty"] - use
             over_rate = (b["rate"] - a["rate"]) if a["rate"] and b["rate"] > a["rate"] and not _same_rate(b["rate"], a["rate"]) else ZERO
             per_se.append({"seId": b["seId"], "seNumber": b["seNumber"], "invoiceNumber": b["invoiceNumber"],
+                               "lineRef": b.get("lineRef"), "byHand": bool(b.get("linkedByHand")), "description": b["description"],
                            "qty": _f(b["qty"]), "rate": _f(b["rate"]), "amount": _f(b["amount"]),
                            "extraQty": _f(over_qty.quantize(QTY))})
             if over_qty > 0 and a["rate"]:
