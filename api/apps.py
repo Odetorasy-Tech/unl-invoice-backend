@@ -26,3 +26,6 @@ class ApiConfig(AppConfig):
 
     def ready(self):
         _plain_bulk_insert()
+        from api.lib import scheduler
+
+        scheduler.maybe_start()  # daily digest + weekly statements (only on the live server)

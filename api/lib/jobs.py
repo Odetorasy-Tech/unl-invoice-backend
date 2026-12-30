@@ -124,13 +124,53 @@ def _run(job_id, environ, body, get_response):
             status="DONE" if ok else "FAILED", http_status=response.status_code, result=result,
             result_path=result_path, result_filename=filename, error=error, updated_at=timezone.now(),
         )
+        _tell_owner(job_id, ok, error)
     except Exception as exc:  # noqa: BLE001
         log.exception("Job %s crashed", job_id)
         Job.objects.filter(id=job_id).update(
             status="FAILED", http_status=500, error=f"The task stopped unexpectedly: {exc}"[:2000], updated_at=timezone.now()
         )
+        _tell_owner(job_id, False, "The task stopped unexpectedly")
     finally:
         close_old_connections()
+
+
+# what a background task is called in its push notification, by the start of its path
+TASK_NAMES = [
+    ("/api/sap/direct", "Sending to SAP", "/postings"),
+    ("/api/sap/check", "Checking SAP", "/postings"),
+    ("/api/approvals/send", "Sending approved emails", "/approvals"),
+    ("/api/approvals/", "Sending the approved email", "/approvals"),
+    ("/api/reminders/send", "Sending overdue reminders", "/reports"),
+    ("/api/invoices/bulk", "Creating invoices in bulk", "/invoices"),
+    ("/api/tracker/import", "Reading the tracker", "/tracker"),
+    ("/api/automation/run/", "Running the automatic task", "/settings"),
+]
+NOTIFY_AFTER = timedelta(seconds=20)  # quicker tasks: the person is still watching the screen
+
+
+def _tell_owner(job_id, ok: bool, error) -> None:
+    from api.lib import push
+    from api.models import Job
+
+    try:
+        job = Job.objects.filter(id=job_id).first()
+        if not job or timezone.now() - job.created_at < NOTIFY_AFTER:
+            return
+        name, url = "Your task", "/"
+        for prefix, label, link in TASK_NAMES:
+            if job.path.startswith(prefix):
+                name, url = label, link
+                break
+        if "/request-approval" in job.path:
+            name, url = "Sending for approval", "/approvals"
+        elif "/email" in job.path and name == "Your task":
+            name, url = "Sending the email", "/"
+        title = f"{name}: done" if ok else f"{name}: did not finish"
+        body = "Open the app to see the results." if ok else (str(error or "Something went wrong.")[:200])
+        push.notify([job.user_id], "task_done", title, body, url=url, tag=f"job-{job.id}")
+    except Exception:  # noqa: BLE001
+        log.exception("Job %s: notification not sent", job_id)
 
 
 def as_json(job) -> dict:

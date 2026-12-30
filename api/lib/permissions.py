@@ -26,6 +26,7 @@ ANY = READ | WRITE
 
 RULES = [
     (ANY, r"^auth/", "VIEWER"),
+    (ANY, r"^(push|me/digest)(/|$)", "VIEWER"),  # your own notifications on your own devices
     (ANY, r"^(users|audit-logs)(/|$)", "ADMIN"),
     (READ, r".*", "VIEWER"),
     # settings & master data

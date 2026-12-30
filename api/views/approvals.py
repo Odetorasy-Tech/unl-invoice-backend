@@ -19,6 +19,7 @@ from rest_framework import serializers
 from rest_framework.decorators import api_view
 from rest_framework.response import Response
 
+from api.lib import push
 from api.lib import document_email as de
 from api.lib.errors import ApiError
 from api.lib.permissions import has_role
@@ -200,6 +201,10 @@ def request_approval(request, document_type, key):
         approval.delete()  # the old request (if any) stays valid
         raise
     _replace_older(approval, request.user)
+    if approver and approver.id != request.user.id:
+        push.notify([approver.id], "approval_request", f"Approval needed: {summary or approval.subject}",
+                    f"{_name(request.user)} asks you to approve an email to {bundle.client.name}.",
+                    url=f"/approvals/{approval.id}", tag=f"approval-{approval.id}")
     return Response(_json(approval, _users(request.user.id, approval.approver_user_id)), status=201)
 
 
@@ -307,6 +312,9 @@ def _send_approved(request, a: EmailApproval, b: dict) -> EmailApproval:
     a.status, a.sent_log_id, a.error = "SENT", result.get("logId"), ""
     a.save()
     if request.user.id != a.requested_by_user_id:
+        push.notify([a.requested_by_user_id], "approval_result", f"Approved and sent: {a.summary or a.subject}",
+                    f"{_name(request.user)} approved your email and it went to the client.",
+                    url=f"/approvals/{a.id}", tag=f"approval-{a.id}")
         _tell_requester(
             a,
             f"Approved and sent: {a.subject}",
@@ -356,6 +364,8 @@ def reject(request, approval_id):
     a.decided_by_user_id, a.decided_at = request.user.id, timezone.now()
     a.save()
     if request.user.id != a.requested_by_user_id:
+        push.notify([a.requested_by_user_id], "approval_result", f"Not approved: {a.summary or a.subject}",
+                    f"{_name(request.user)}: {a.decision_note}", url=f"/approvals/{a.id}", tag=f"approval-{a.id}")
         _tell_requester(
             a,
             f"Not approved: {a.subject}",

@@ -15,6 +15,7 @@ class ItemBody(serializers.Serializer):
     documentType = serializers.ChoiceField(choices=list(pa.DOC_MODELS))
     documentId = serializers.IntegerField()
     gross = serializers.DecimalField(max_digits=20, decimal_places=2)
+    vat = serializers.DecimalField(max_digits=20, decimal_places=2, required=False, default=0)  # VAT withheld
     wht = serializers.DecimalField(max_digits=20, decimal_places=2, required=False, default=0)
     ncd = serializers.DecimalField(max_digits=20, decimal_places=2, required=False, default=0)
     net = serializers.DecimalField(max_digits=20, decimal_places=2, required=False, allow_null=True)
@@ -86,6 +87,10 @@ def advice_cancel(request, advice_id):
         raise ApiError("This advice was used to knock off a bank receipt. Undo that receipt first.", 400)
     a.cancelled_at = timezone.now()
     a.save(update_fields=["cancelled_at"])
+    # its documents no longer show this advice (they go back to plain unpaid)
+    pa._relabel_documents(a, a.client_advice_number or a.internal_id, None)
+    if a.client_advice_number:
+        pa._relabel_documents(a, a.internal_id, None)
     return Response(pa.advice_json(a))
 
 

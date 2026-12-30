@@ -961,6 +961,13 @@ class AutomationSettings(models.Model):
     weekly_report_recipients = models.JSONField(default=list)
     weekly_sap_enabled = models.BooleanField(default=False)
     sap_batch_recipients = models.JSONField(default=list)
+    # migration 0047: stuck-documents thresholds {step: days}, daily digest hour, weekly statements
+    stuck_days = models.JSONField(default=dict, blank=True)
+    digest_hour = models.IntegerField(default=7)  # Lagos time, 0-23
+    statements_enabled = models.BooleanField(default=False)
+    statements_weekday = models.IntegerField(default=0)  # 0 = Monday
+    statements_hour = models.IntegerField(default=9)
+    statements_client_ids = models.JSONField(default=list, blank=True)
     updated_at = models.DateTimeField(null=True, blank=True)
 
     class Meta:
@@ -1278,6 +1285,7 @@ class PaymentAdviceItem(models.Model):
     document_type = models.CharField(max_length=20)
     document_id = models.IntegerField()
     gross = models.DecimalField(max_digits=20, decimal_places=2, default=0)
+    vat = models.DecimalField(max_digits=20, decimal_places=2, default=0)  # VAT withheld by the client
     wht = models.DecimalField(max_digits=20, decimal_places=2, default=0)
     ncd = models.DecimalField(max_digits=20, decimal_places=2, default=0)
     net = models.DecimalField(max_digits=20, decimal_places=2, default=0)
@@ -1308,3 +1316,61 @@ class Job(models.Model):
         db_table = "jobs"
         constraints = [models.UniqueConstraint(fields=["user_id", "idempotency_key"], name="jobs_user_key_unique")]
 
+
+
+class PushSubscription(models.Model):
+    """One browser or installed app that asked for notifications (Web Push)."""
+
+    id = models.AutoField(primary_key=True)
+    user_id = models.CharField(max_length=64, db_index=True)
+    endpoint = models.TextField(unique=True)
+    p256dh = models.CharField(max_length=200)
+    auth = models.CharField(max_length=100)
+    device = models.CharField(max_length=200, default="", blank=True)  # e.g. "Chrome on Android"
+    muted = models.JSONField(default=list, blank=True)  # event names this person turned off (api/lib/push.py EVENTS)
+    created_at = models.DateTimeField(default=timezone.now)
+    last_sent_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        db_table = "push_subscriptions"
+
+
+class PushKeys(models.Model):
+    """VAPID keys made once on first use. The private key is encrypted (api/lib/crypto.py).
+    VAPID_PUBLIC_KEY / VAPID_PRIVATE_KEY in the environment win over this row."""
+
+    id = models.AutoField(primary_key=True)
+    public_key = models.TextField()
+    private_key_encrypted = models.TextField()
+    created_at = models.DateTimeField(default=timezone.now)
+
+    class Meta:
+        db_table = "push_keys"
+
+
+class UserDigest(models.Model):
+    """A person's choice for the daily digest (off until they turn it on)."""
+
+    id = models.AutoField(primary_key=True)
+    user_id = models.CharField(max_length=64, unique=True)
+    by_push = models.BooleanField(default=False)
+    by_email = models.BooleanField(default=False)
+    updated_at = models.DateTimeField(default=timezone.now)
+
+    class Meta:
+        db_table = "user_digests"
+
+
+class ScheduledRun(models.Model):
+    """One row per scheduled job per time slot, so a job runs once even with several servers."""
+
+    id = models.AutoField(primary_key=True)
+    job = models.CharField(max_length=40)
+    slot = models.CharField(max_length=40)  # e.g. 2026-12-30 (daily) or 2026-W01 (weekly)
+    started_at = models.DateTimeField(default=timezone.now)
+    finished_at = models.DateTimeField(null=True, blank=True)
+    result = models.JSONField(default=dict, blank=True)
+
+    class Meta:
+        db_table = "scheduled_runs"
+        constraints = [models.UniqueConstraint(fields=["job", "slot"], name="scheduled_run_once")]

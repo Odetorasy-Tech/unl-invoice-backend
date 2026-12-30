@@ -122,12 +122,22 @@ def _automation_json(a):
         "weeklyReportRecipients": a.weekly_report_recipients or [],
         "weeklySapEnabled": a.weekly_sap_enabled,
         "sapBatchRecipients": a.sap_batch_recipients or [],
+        "digestHour": a.digest_hour,
+        "statementsEnabled": a.statements_enabled,
+        "statementsWeekday": a.statements_weekday,
+        "statementsHour": a.statements_hour,
+        "statementsClientIds": a.statements_client_ids or [],
         "schedule": {
             "reminders": "Mondays 08:00 (Lagos)",
             "weekly-report": "Mondays 07:00 (Lagos)",
             "weekly-sap": "Fridays 15:00 (Lagos)",
+            "digest": f"Every day {a.digest_hour:02d}:00 (Lagos)",
+            "statements": f"{WEEKDAYS[a.statements_weekday % 7]}s {a.statements_hour:02d}:00 (Lagos)",
         },
     }
+
+
+WEEKDAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
 
 
 class AutomationBody(serializers.Serializer):
@@ -137,6 +147,11 @@ class AutomationBody(serializers.Serializer):
     weeklyReportRecipients = serializers.ListField(child=serializers.CharField(), required=False)
     weeklySapEnabled = serializers.BooleanField(required=False)
     sapBatchRecipients = serializers.ListField(child=serializers.CharField(), required=False)
+    digestHour = serializers.IntegerField(required=False, min_value=0, max_value=23)
+    statementsEnabled = serializers.BooleanField(required=False)
+    statementsWeekday = serializers.IntegerField(required=False, min_value=0, max_value=6)
+    statementsHour = serializers.IntegerField(required=False, min_value=0, max_value=23)
+    statementsClientIds = serializers.ListField(child=serializers.IntegerField(), required=False)
 
 
 @api_view(["GET", "PUT"])
@@ -149,6 +164,10 @@ def automation_settings(request):
             ("reminderMinDaysOverdue", "reminder_min_days_overdue"),
             ("weeklyReportEnabled", "weekly_report_enabled"),
             ("weeklySapEnabled", "weekly_sap_enabled"),
+            ("digestHour", "digest_hour"),
+            ("statementsEnabled", "statements_enabled"),
+            ("statementsWeekday", "statements_weekday"),
+            ("statementsHour", "statements_hour"),
         ):
             if src in b:
                 setattr(a, dst, b[src])
@@ -156,6 +175,9 @@ def automation_settings(request):
             a.weekly_report_recipients = de.clean_emails(b["weeklyReportRecipients"])
         if "sapBatchRecipients" in b:
             a.sap_batch_recipients = de.clean_emails(b["sapBatchRecipients"])
+        if "statementsClientIds" in b:
+            known = set(Client.objects.filter(id__in=b["statementsClientIds"]).values_list("id", flat=True))
+            a.statements_client_ids = sorted(known)
         a.updated_at = timezone.now()
         a.save()
     return Response(_automation_json(a))
@@ -295,3 +317,59 @@ def location_report_download(request):
     as_at = _as_at(request)
     name = f"Location_{loc.name.replace(' ', '_')}_{as_at:%Y%m%d}.xlsx"
     return _xlsx(distribution.location_report_xlsx(loc.id, as_at), name)
+
+
+# ---------------------------------------------------------------- cash expected vs received
+
+
+@api_view(["GET"])
+def cash_actual(request):
+    """?from=YYYY-MM-DD&to=YYYY-MM-DD[&clientId=][&format=pdf|xlsx]. Default: this month so far."""
+    from api.lib.tracking import today
+    from api.reports import cash_actual as ca
+
+    p = request.query_params
+    t = today()
+    start = _date(p.get("from"), "from") or t.replace(day=1)
+    end = _date(p.get("to"), "to") or t
+    data = ca.build(start, end, int_param(p.get("clientId")))
+    name = f"Cash_expected_vs_received_{data['start']}_{data['end']}"
+    fmt = p.get("format")
+    if fmt == "xlsx":
+        return _xlsx(ca.excel(data), f"{name}.xlsx")
+    if fmt == "pdf":
+        resp = HttpResponse(ca.pdf(data), content_type="application/pdf")
+        disp = "attachment" if p.get("download") == "1" else "inline"
+        resp["Content-Disposition"] = f'{disp}; filename="{name}.pdf"'
+        return resp
+    return Response(data)
+
+
+# ---------------------------------------------------------------- stuck documents
+
+
+@api_view(["GET", "PUT"])
+def stuck_documents(request):
+    """GET: everything waiting too long at one step. PUT {days: {step: n}}: change the thresholds."""
+    from api.lib import stuck
+
+    if request.method == "PUT":
+        days = request.data.get("days") if isinstance(request.data, dict) else None
+        if not isinstance(days, dict):
+            raise ApiError("Send the days for each step", 400)
+        clean = {}
+        for k, v in days.items():
+            if k not in stuck.STEPS:
+                raise ApiError(f"Unknown step {k}", 400)
+            try:
+                n = int(v)
+            except (TypeError, ValueError):
+                raise ApiError("Days must be a whole number", 400)
+            if not 0 <= n <= 365:
+                raise ApiError("Days must be between 0 and 365", 400)
+            clean[k] = n
+        a = automation()
+        a.stuck_days = {**(a.stuck_days or {}), **clean}
+        a.updated_at = timezone.now()
+        a.save(update_fields=["stuck_days", "updated_at"])
+    return Response(stuck.build(int_param(request.query_params.get("clientId"))))

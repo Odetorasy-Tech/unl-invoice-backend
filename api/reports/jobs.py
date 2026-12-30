@@ -25,6 +25,19 @@ def run(name: str, force: bool = False):
         if not (a.weekly_report_enabled or force):
             return {"job": name, "status": "DISABLED"}
         return {"job": name, **send_weekly_report()}
+    if name == "digest":
+        from .digest import send_digest
+
+        return {"job": name, **send_digest()}
+    if name == "statements":
+        if not (a.statements_enabled or force):
+            return {"job": name, "status": "DISABLED"}
+        ids = set(a.statements_client_ids or [])
+        if not ids:
+            return {"job": name, "status": "NO_CLIENTS", "results": []}
+        from .ageing import send_statements
+
+        return {"job": name, "results": send_statements(ids)}
     if name == "weekly-sap":
         if not (a.weekly_sap_enabled or force):
             return {"job": name, "status": "DISABLED"}
@@ -32,4 +45,4 @@ def run(name: str, force: bool = False):
     raise ValueError(f"Unknown job {name!r}")
 
 
-JOBS = ("reminders", "weekly-report", "weekly-sap")
+JOBS = ("reminders", "weekly-report", "weekly-sap", "digest", "statements")

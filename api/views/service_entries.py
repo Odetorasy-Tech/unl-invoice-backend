@@ -70,6 +70,44 @@ class SeBody(serializers.Serializer):
     notes = serializers.CharField(required=False, allow_blank=True, default="")
     # moving an invoiced SE to the right WCC (it was linked to the wrong one): why
     correctionReason = serializers.CharField(required=False, allow_blank=True, default="")
+    # the person saw the "looks like a duplicate" warning and chose to save anyway
+    allowDuplicate = serializers.BooleanField(required=False, default=False)
+
+
+def possible_duplicates(b, exclude_id=None) -> list:
+    """Other SEs that look like this one: same WCC with the same amount, or same PO with the same amount."""
+    usd, ngn = b.get("amountUsd"), b.get("amountNgn")
+    if not usd and not ngn:
+        return []
+    amount_q = Q()
+    if usd:
+        amount_q |= Q(amount_usd=usd)
+    if ngn:
+        amount_q |= Q(amount_ngn=ngn)
+    where = Q()
+    if b.get("wccId"):
+        where |= Q(wcc_id=b["wccId"])
+    po = (b.get("poNumber") or "").strip()
+    if po:
+        where |= Q(po_number__iexact=po)
+    if not where:
+        return []
+    out = []
+    for se in ServiceEntry.objects.filter(where & amount_q).exclude(id=exclude_id or 0)[:10]:
+        why = "same WCC and amount" if b.get("wccId") and se.wcc_id == b["wccId"] else "same PO and amount"
+        out.append({"id": se.id, "seNumber": se.se_number, "reason": why,
+                    "amountUsd": float(se.amount_usd) if se.amount_usd else None,
+                    "amountNgn": float(se.amount_ngn) if se.amount_ngn else None})
+    return out
+
+
+def _duplicate_guard(b, exclude_id=None):
+    if b.get("allowDuplicate"):
+        return
+    dups = possible_duplicates(b, exclude_id)
+    if dups:
+        raise ApiError("This SE looks like one already in the app.", 409,
+                       extra={"code": "possible_duplicate", "duplicates": dups})
 
 
 def _changes(se, b) -> list:
@@ -156,6 +194,7 @@ def service_entries(request):
     number = se_lib.norm(b["seNumber"])
     if ServiceEntry.objects.filter(se_number=number).exists():
         raise ApiError(f"SE {number} already exists. Search for it and edit it instead.", 400)
+    _duplicate_guard(b)
     se = ServiceEntry(se_number=number)
     _apply(se, b)
     se.save()
@@ -181,6 +220,9 @@ def service_entry_item(request, se_id):
     number = se_lib.norm(b["seNumber"])
     if number != se.se_number and ServiceEntry.objects.filter(se_number=number).exists():
         raise ApiError(f"SE {number} already exists.", 400)
+    moved = (b.get("wccId") or None) != (se.wcc_id or None) or (b.get("poNumber") or "").strip().upper() != (se.po_number or "").upper()
+    if moved or _num(b.get("amountUsd")) != _num(se.amount_usd) or _num(b.get("amountNgn")) != _num(se.amount_ngn):
+        _duplicate_guard(b, se.id)
     from api.lib import reconcile
 
     with transaction.atomic():

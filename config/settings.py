@@ -182,6 +182,12 @@ MS_SMTP_PASSWORD = env("MS_SMTP_PASSWORD", "")
 MS_TENANT_ID = env("MS_TENANT_ID", "")
 MS_CLIENT_ID = env("MS_CLIENT_ID", "")
 MS_CLIENT_SECRET = env("MS_CLIENT_SECRET", "")
+
+# ---- Push notifications (api/lib/push.py). Optional: without these the app makes its own
+# key pair once and keeps it encrypted in the database.
+VAPID_PUBLIC_KEY = env("VAPID_PUBLIC_KEY", "")
+VAPID_PRIVATE_KEY = env("VAPID_PRIVATE_KEY", "")
+VAPID_SUBJECT = env("VAPID_SUBJECT", "")  # mailto:you@company.com or https://your-app
 MS_SENDER = env("MS_SENDER", "")  # mailbox that sends, e.g. accounts@uniterm.com
 # From header for both Microsoft options, e.g. "Uniterm Accounts <accounts@uniterm.com>"
 MS_FROM = env("MS_FROM", MS_SENDER or MS_SMTP_USER)

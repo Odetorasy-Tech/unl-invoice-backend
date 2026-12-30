@@ -3,6 +3,7 @@ from datetime import date, timedelta
 from decimal import Decimal
 
 from django.db import transaction
+from django.db.models import Q
 from django.utils import timezone
 from rest_framework import serializers
 from rest_framework.decorators import api_view
@@ -68,6 +69,10 @@ class InvoiceBody(serializers.Serializer):
     isProforma = serializers.BooleanField(required=False, default=False)
     # own payment terms (days); empty = the client's default
     paymentTermsDays = serializers.IntegerField(required=False, allow_null=True, min_value=0, max_value=3650)
+    # SAP choices confirmed on the form (create only). Blank = follow the client's SAP settings.
+    sapSalesUnit = serializers.CharField(required=False, allow_blank=True, allow_null=True)
+    sapMarkupProduct = serializers.CharField(required=False, allow_blank=True, allow_null=True)
+    sapLineProducts = serializers.ListField(child=serializers.CharField(allow_blank=True, allow_null=True), required=False)
 
 
 class TrackingBody(serializers.Serializer):
@@ -108,16 +113,21 @@ def calc_due_date(base: str, days: int) -> str:
 
 
 def _line_items(body):
-    return [
-        {
+    picks = body.get("sapLineProducts") or []
+    out = []
+    for idx, item in enumerate(body["lineItems"]):
+        li = {
             "serialNo": int(item["serialNo"]) if item.get("serialNo") is not None else idx + 1,
             "description": item["description"],
             "qty": item["qty"],
             "rate": item["rate"],
             "amount": float(D(item["qty"]) * D(item["rate"])),
         }
-        for idx, item in enumerate(body["lineItems"])
-    ]
+        prod = (picks[idx] or "").strip() if idx < len(picks) and picks[idx] else ""
+        if prod:
+            li["sapProduct"] = prod  # chosen on the form; otherwise the client's default is used
+        out.append(li)
+    return out
 
 
 def _core_fields(body, line_items, markup):
@@ -219,6 +229,8 @@ def create_invoices(body, user) -> list:
     core = {
         **_core_fields(body, line_items, markup), **_prepared_fields(prepared),
         "posted": False, "paid": False, "is_proforma": proforma, "vat_rate": rate,
+        "sap_sales_unit": None if proforma else ((body.get("sapSalesUnit") or "").strip() or None),
+        "sap_markup_product": None if proforma else ((body.get("sapMarkupProduct") or "").strip() or None),
     }
     if body.get("seNumber") and not proforma:
         se_lib.ensure(body["seNumber"], client_id=body["clientId"], po_number=body.get("poNumber"))
@@ -511,36 +523,54 @@ def _snapshot_proformas(invoices):
 @api_view(["GET"])
 def duplicates(request):
     """
-    Possible duplicates of an invoice about to be saved: same client and period
-    with the same total, or the same client, PO and period in the same currency.
+    Possible duplicates of an invoice about to be saved (a warning; the person can save anyway):
+    same client + period + total, same client + PO + period, same PO + amount (any period),
+    the same SE already on another invoice, or the same number written differently (tracker).
     """
     p = request.query_params
     client_id = int_param(p.get("clientId"))
-    period = (p.get("period") or "").strip().upper()
-    if not client_id or not period:
+    if not client_id:
         return Response([])
-    po = (p.get("poNumber") or "").strip().upper()
-    currency = currency_param(p.get("currency")) or ""
     try:
         total = D(p.get("total")) if p.get("total") not in (None, "") else None
     except Exception:  # noqa: BLE001
         total = None
-    return Response(find_duplicates(client_id, period, total, po, currency, int_param(p.get("excludeId"))))
+    return Response(find_duplicates(
+        client_id, p.get("period") or "", total, p.get("poNumber") or "", currency_param(p.get("currency")) or "",
+        int_param(p.get("excludeId")), se_number=p.get("seNumber") or "", number=p.get("invoiceNumber") or "",
+    ))
 
 
-def find_duplicates(client_id, period, total=None, po="", currency="", exclude=None):
-    """Invoices of this client and period with the same total, or the same PO (and currency)."""
+def _norm_number(s) -> str:
+    return "".join(ch for ch in str(s or "").upper() if ch.isalnum())
+
+
+def find_duplicates(client_id, period, total=None, po="", currency="", exclude=None, se_number="", number=""):
+    """Invoices that look like the one about to be saved, each with why."""
+    from api.lib import service_entries as se_lib
+
     period = (period or "").strip().upper()
     po = (po or "").strip().upper()
+    se = se_lib.norm(se_number) if se_number else ""
+    num = _norm_number(number)
     out = []
-    for inv in Invoice.objects.filter(client_id=client_id).exclude(id=exclude or 0):
-        if (inv.period or "").strip().upper() != period:
-            continue
+    qs = Invoice.objects.filter(is_proforma=False).exclude(id=exclude or 0)
+    for inv in qs.filter(Q(client_id=client_id) | Q(se_number__iexact=se) if se else Q(client_id=client_id)):
+        same_client = inv.client_id == client_id
         reasons = []
-        if total is not None and abs(D(inv.total) - D(total)) < D("0.01"):
+        same_period = bool(period) and (inv.period or "").strip().upper() == period
+        same_total = total is not None and abs(D(inv.total) - D(total)) < D("0.01")
+        same_po = bool(po) and (inv.po_number or "").strip().upper() == po and (not currency or inv.currency == currency)
+        if same_client and same_period and same_total:
             reasons.append("same period and total")
-        if po and (inv.po_number or "").strip().upper() == po and (not currency or inv.currency == currency):
+        if same_client and same_po and same_period:
             reasons.append("same PO and period")
+        elif same_client and same_po and same_total:
+            reasons.append("same PO and amount")
+        if se and se_lib.norm(inv.se_number or "") == se:
+            reasons.append(f"SE {se} is already on it")
+        if num and len(num) >= 6 and _norm_number(inv.invoice_number) == num:
+            reasons.append("same invoice number")
         if reasons:
             out.append({"id": inv.id, "invoiceNumber": inv.invoice_number, "invoiceDate": inv.invoice_date,
                         "currency": inv.currency, "total": float(inv.total), "reason": " and ".join(reasons)})

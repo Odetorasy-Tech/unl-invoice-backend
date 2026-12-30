@@ -261,7 +261,7 @@ def knock_off(receipt: Receipt, rows, mode, pa_number=""):
         from api.lib import payment_advices
 
         payment_advices.link_receipt(receipt, receipt.payment_advice_number,
-                                     [(p["type"], p["obj"].id, p["gross"], p["wht"], p["ncd"], p["net"]) for p in plan])
+                                     [(p["type"], p["obj"].id, p["gross"], p["vat"], p["wht"], p["ncd"], p["net"]) for p in plan])
     return {"paid": sum(1 for p in plan if p["obj"].paid), "partPaid": sum(1 for p in plan if not p["obj"].paid)}
 
 

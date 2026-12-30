@@ -76,23 +76,32 @@ def save(advice: PaymentAdvice | None, body: dict, user=None) -> PaymentAdvice:
             obj = _doc(it["documentType"], it["documentId"])
             if obj.client_id != client_id:
                 raise ApiError(f"{doc_number(it['documentType'], obj)} belongs to another client.", 400)
-            gross, wht, ncd = _d(it.get("gross")), _d(it.get("wht")), _d(it.get("ncd"))
-            net = _d(it["net"]) if it.get("net") not in (None, "") else gross - wht - ncd
-            rows.append((it["documentType"], obj.id, gross, wht, ncd, net))
+            gross, vat, wht, ncd = _d(it.get("gross")), _d(it.get("vat")), _d(it.get("wht")), _d(it.get("ncd"))
+            net = _d(it["net"]) if it.get("net") not in (None, "") else gross - vat - wht - ncd
+            rows.append((it["documentType"], obj.id, gross, vat, wht, ncd, net))
         if advice is None:
             advice = PaymentAdvice(internal_id=next_internal_id(), created_by_user_id=str(getattr(user, "id", "") or ""))
         advice.client_id = client_id
         advice.client_advice_number = number
         advice.advice_date = body.get("adviceDate")
         advice.currency = body["currency"]
-        advice.amount = sum((r[5] for r in rows), ZERO)
+        advice.amount = sum((r[6] for r in rows), ZERO)
         advice.notes = body.get("notes") or ""
+        if advice.pk:  # documents taken off this advice lose its number
+            kept = {(t, i) for t, i, *_ in rows}
+            old_label = PaymentAdvice.objects.filter(id=advice.pk).values_list("client_advice_number", flat=True).first() \
+                or advice.internal_id
+            for it in PaymentAdviceItem.objects.filter(advice_id=advice.pk):
+                model = DOC_MODELS.get(it.document_type)
+                if (it.document_type, it.document_id) not in kept and model is not None:
+                    model.objects.filter(id=it.document_id, payment_advice_number__in=[old_label, advice.internal_id]) \
+                        .update(payment_advice_number=None)
         advice.updated_at = timezone.now()
         advice.save()
         PaymentAdviceItem.objects.filter(advice_id=advice.id).delete()
         PaymentAdviceItem.objects.bulk_create([
-            PaymentAdviceItem(advice_id=advice.id, document_type=t, document_id=i, gross=g, wht=w, ncd=n, net=net)
-            for t, i, g, w, n, net in rows
+            PaymentAdviceItem(advice_id=advice.id, document_type=t, document_id=i, gross=g, vat=v, wht=w, ncd=n, net=net)
+            for t, i, g, v, w, n, net in rows
         ])
         _stamp_documents(advice, rows)
     return advice
@@ -139,14 +148,15 @@ def _stamp_documents(advice, rows):
 
 
 def _create(fields: dict, items, user=None) -> PaymentAdvice:
-    """items: [(type, document id, gross, wht, ncd, net)]. Call inside a transaction."""
+    """items: [(type, document id, gross, vat, wht, ncd, net)]. Call inside a transaction."""
     day = fields.get("advice_date")
     year = day.year if hasattr(day, "year") else None  # numbered in the year of the payment
     advice = PaymentAdvice.objects.create(internal_id=next_internal_id(year),
                                           created_by_user_id=str(getattr(user, "id", "") or ""), **fields)
     PaymentAdviceItem.objects.bulk_create([
-        PaymentAdviceItem(advice_id=advice.id, document_type=t, document_id=i, gross=_d(g), wht=_d(w), ncd=_d(n), net=_d(net))
-        for t, i, g, w, n, net in items])
+        PaymentAdviceItem(advice_id=advice.id, document_type=t, document_id=i, gross=_d(g), vat=_d(v), wht=_d(w), ncd=_d(n),
+                          net=_d(net))
+        for t, i, g, v, w, n, net in items])
     _stamp_documents(advice, items)
     return advice
 
@@ -154,7 +164,7 @@ def _create(fields: dict, items, user=None) -> PaymentAdvice:
 def link_receipt(receipt, pa_number, items, user=None):
     """
     Called when a receipt is knocked off. Links the logged advice with that number, or makes one
-    (source RECEIPT) so every payment has an advice. items = [(type, document id, gross, wht, ncd, net)].
+    (source RECEIPT) so every payment has an advice. items = [(type, document id, gross, vat, wht, ncd, net)].
     """
     pa_number = (pa_number or "").strip()
     advice = None
@@ -169,7 +179,7 @@ def link_receipt(receipt, pa_number, items, user=None):
         with transaction.atomic():
             advice = _create(dict(
                 client_id=receipt.client_id, client_advice_number=pa_number, advice_date=receipt.received_date,
-                currency=receipt.currency, amount=sum((_d(x[5]) for x in items), ZERO), receipt_id=receipt.id,
+                currency=receipt.currency, amount=sum((_d(x[6]) for x in items), ZERO), receipt_id=receipt.id,
                 source="RECEIPT", notes="Made from the knocked-off payment"), items, user)
     elif not advice.receipt_id:
         advice.receipt_id = receipt.id
@@ -211,7 +221,8 @@ def record_document_payment(doc_type, obj, payment, user=None) -> PaymentAdvice:
             client_id=obj.client_id, client_advice_number="", advice_date=advice_date, currency=currency,
             amount=_d(payment.net_amount_received), source="DOCUMENT", payment_type=doc_type, payment_line_id=payment.id,
             notes=f"Payment recorded on {number}" + (f" (reference {ref})" if ref else "")),
-            [(doc_type, obj.id, payment.gross_amount, payment.wht_amount, payment.ncd_amount, payment.net_amount_received)],
+            [(doc_type, obj.id, payment.gross_amount, payment.vat_deducted, payment.wht_amount, payment.ncd_amount,
+              payment.net_amount_received)],
             user)
 
 
@@ -245,7 +256,7 @@ def advice_json(a: PaymentAdvice, with_items=True) -> dict:
             obj = model.objects.filter(id=it.document_id).first() if model else None
             items.append({"documentType": it.document_type, "documentId": it.document_id,
                           "number": doc_number(it.document_type, obj) if obj else "", "gross": float(it.gross),
-                          "wht": float(it.wht), "ncd": float(it.ncd), "net": float(it.net)})
+                          "vat": float(it.vat), "wht": float(it.wht), "ncd": float(it.ncd), "net": float(it.net)})
         out["items"] = items
     return out
 

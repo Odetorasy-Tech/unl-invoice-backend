@@ -549,3 +549,40 @@ def location_invoice_sap(request, invoice_id):
                     li.sap_product = _clean(prod)
                     li.save(update_fields=["sap_product"])
     return Response(_choices_json("LOCATION_INVOICE", inv))
+
+
+class InvoiceSapPreviewBody(serializers.Serializer):
+    clientId = serializers.IntegerField()
+    description = serializers.CharField(required=False, allow_blank=True, allow_null=True, default="")
+    markupPercent = serializers.FloatField(required=False, default=0)
+    markupAmount = serializers.FloatField(required=False, allow_null=True)
+    lineDescriptions = serializers.ListField(child=serializers.CharField(allow_blank=True), allow_empty=True)
+
+
+@api_view(["POST"])
+def invoice_sap_preview(request):
+    """
+    For a new invoice that is not saved yet: the SAP sales unit, service-charge product and line product
+    it will post with by default, so the person can confirm (or change) them before saving.
+    """
+    from api.models import Client, Invoice, SapClientConfig
+
+    b = parse(InvoiceSapPreviewBody, request.data)
+    client = Client.objects.filter(id=b["clientId"]).first()
+    if not client:
+        raise ApiError("Pick a client first.", 400)
+    draft = Invoice(  # never saved: only to work out the defaults
+        client_id=client.id, description=b.get("description") or "",
+        markup_percent=b.get("markupPercent") or 0, service_charge=b.get("markupAmount") or 0,
+        line_items=[{"description": d} for d in b["lineDescriptions"]] or [{}],
+    )
+    cfg = SapClientConfig.objects.filter(client_id=client.id).first()
+    d = service.invoice_defaults(draft, cfg)
+    problems = []
+    if cfg is None or not cfg.account_id:
+        problems.append(f"No SAP account ID for client {client.code}. Add it in Settings > SAP.")
+    return Response({
+        "hasMarkup": service.invoice_shape(draft) == "with_markup",
+        "defaults": {"salesUnit": d["salesUnit"], "markupProduct": d["markupProduct"], "lineProduct": d["lineProduct"]},
+        "problems": problems,
+    })

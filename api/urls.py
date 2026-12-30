@@ -2,11 +2,14 @@
 from django.urls import path, re_path
 
 from api.views import (
+    activity,
     dashboard,
     documents_list,
     jobs,
     payment_advices,
+    push,
     reconcile,
+    search,
     document_files,
     receipts,
     approvals,
@@ -48,6 +51,15 @@ urlpatterns = [
     path("auth/settings/change-password", auth.settings_change_password),
     path("auth/settings/reset-password", auth.settings_reset_password),
     path("auth/profile", auth.update_profile),
+    path("search", search.search),
+    path("activity/<str:kind>/<int:doc_id>", activity.activity),
+    # ---- push notifications (this phone or computer)
+    path("push", push.push_state),
+    path("push/subscribe", push.push_subscribe),
+    path("push/unsubscribe", push.push_unsubscribe),
+    path("push/events", push.push_events),
+    path("push/test", push.push_test),
+    path("me/digest", push.my_digest),
     path("auth/profile-image/request-url", auth.profile_image_request_url),
     path("auth/signature/request-url", auth.signature_request_url),
     # ---- invoices
@@ -132,6 +144,7 @@ urlpatterns = [
     path("reconcile/coverages/<int:coverage_id>/reverse", reconcile.reverse),
     path("invoices/<int:invoice_id>/pfi-reconciliation", reconcile.pfi_for_invoice),
     path("document-flow/<str:kind>/<int:doc_id>", reconcile.document_flow),
+    path("invoices/sap-preview", sap.invoice_sap_preview),
     path("invoices/<int:invoice_id>/sap", sap.invoice_sap),
     path("locations/<int:location_id>/exchange-rate", locations.exchange_rate),
     path("location-invoices/<int:invoice_id>/sap", sap.location_invoice_sap),
@@ -172,6 +185,8 @@ urlpatterns = [
     path("payment-advices/<int:advice_id>/cancel", payment_advices.advice_cancel),
     path("payment-advices/<int:advice_id>/pdf", payment_advices.advice_pdf),
     path("reports/cash-forecast", reports.cash_forecast),
+    path("reports/cash-actual", reports.cash_actual),
+    path("reports/stuck", reports.stuck_documents),
     path("reports/wccs-to-invoice", reports.wccs_to_invoice),
     path("reports/weekly", reports.weekly_report),
     path("reports/ageing", reports.ageing_report),

@@ -123,15 +123,20 @@ def payment_advice_pdf(a: dict) -> bytes:
     rep = kit.Report("Payment", "advice", subtitle=f"{a.get('clientName') or ''}  ·  {kit.nice_date(a.get('adviceDate'))}",
                      reference=("Advice", a.get("internalId") or ""), subject=f"Payment advice {a.get('internalId')}")
     gross = sum(i["gross"] for i in items)
+    vat = sum(i.get("vat", 0) for i in items)
     wht = sum(i["wht"] for i in items)
     ncd = sum(i["ncd"] for i in items)
     net = sum(i["net"] for i in items)
     rep.tiles([
-        {"label": "Gross", "value": kit.money(gross, cur), "span": 3, "lead": True,
+        {"label": "Gross", "value": kit.money(gross, cur), "span": 4, "lead": True,
          "hint": f"{len(items)} document{'s' if len(items) != 1 else ''}"},
-        {"label": "WHT", "value": kit.money(wht, cur), "span": 3, "lead": True},
-        {"label": "NCD", "value": kit.money(ncd, cur), "span": 3, "lead": True},
-        {"label": "Net", "value": kit.money(net, cur), "span": 3, "lead": True, "tone": "in"},
+        {"label": "Withheld", "value": kit.money(vat + wht + ncd, cur), "span": 4, "lead": True, "hint": "VAT, WHT and NCD"},
+        {"label": "Net", "value": kit.money(net, cur), "span": 4, "lead": True, "tone": "in"},
+    ])
+    rep.tiles([
+        {"label": "VAT withheld", "value": kit.money(vat, cur), "span": 4},
+        {"label": "WHT", "value": kit.money(wht, cur), "span": 4},
+        {"label": "NCD", "value": kit.money(ncd, cur), "span": 4},
     ])
     rep.section("Advice")
     status = "Cancelled" if a.get("cancelledAt") else ("Knocked off" if a.get("receiptId") else "Waiting for the money")
@@ -145,8 +150,9 @@ def payment_advice_pdf(a: dict) -> bytes:
     ])
     rep.section("Documents paid", f"Amounts in {cur}")
     columns = [
-        {"key": "number", "label": "Document", "span": 4, "bold": True, "link": "_url"},
+        {"key": "number", "label": "Document", "span": 2, "bold": True, "link": "_url"},
         {"key": "gross", "label": "Gross", "span": 2, "align": "right", "money": True},
+        {"key": "vat", "label": "VAT withheld", "span": 2, "align": "right", "money": True},
         {"key": "wht", "label": "WHT", "span": 2, "align": "right", "money": True},
         {"key": "ncd", "label": "NCD", "span": 2, "align": "right", "money": True},
         {"key": "net", "label": "Net", "span": 2, "align": "right", "money": True, "tone": "in"},
@@ -154,7 +160,7 @@ def payment_advice_pdf(a: dict) -> bytes:
     href = {"INVOICE": "/invoices/{}", "LOCATION_INVOICE": "/location-invoices/{}", "DEBIT_NOTE": "/debit-notes/{}"}
     rows = [{**i, "number": i.get("number") or f"#{i['documentId']}",
              "_url": kit.app_url(href.get(i["documentType"], "").format(i["documentId"]))} for i in items]
-    rep.table(columns, rows, [{"number": "Total", "gross": gross, "wht": wht, "ncd": ncd, "net": net}])
+    rep.table(columns, rows, [{"number": "Total", "gross": gross, "vat": vat, "wht": wht, "ncd": ncd, "net": net}])
     if a.get("notes"):
         rep.note(f"Notes: {a['notes']}")
     return rep.output()
