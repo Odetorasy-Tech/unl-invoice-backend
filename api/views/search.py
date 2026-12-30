@@ -64,7 +64,7 @@ def search(request):
     for se in ServiceEntry.objects.filter(Q(se_number__icontains=q) | Q(po_number__icontains=q)).order_by("-id")[:LIMIT]:
         m = _matched(q, [("PO", se.po_number)]) if q.lower() not in se.se_number.lower() else ""
         out.append(_hit("SE", "Service entries", se.id, se.se_number, f"{name(se.client_id)} · PO {se.po_number or '-'}",
-                        f"/reconcile?se={se.se_number}", m))
+                        f"/reconcile?se={se.id}", m))
 
     for a in PaymentAdvice.objects.filter(Q(internal_id__icontains=q) | Q(client_advice_number__icontains=q)).order_by("-id")[:LIMIT]:
         out.append(_hit("ADVICE", "Payment advices", a.id, a.client_advice_number or a.internal_id,

@@ -178,6 +178,10 @@ class Doc:
             self.number = obj.wcc_number or f"WCC {obj.id}"
             self.needed = wcc_currency.allocation(obj)
             self.rate = rate_for(obj, locations)
+            # A WCC priced in ONE currency and split for payment needs the rate: an SE paid in the other
+            # currency covers it at that rate. A WCC priced in BOTH currencies (lines in USD and lines in
+            # NGN) does not: each currency stands alone, so each has its own excess.
+            self.cross_fill = bool(obj.value_currency in ("USD", "NGN") and obj.split_enabled)
             self.raised = obj.created_at.date().isoformat() if obj.created_at else None
             self.title = wcc_title(obj, first_line)
         else:
@@ -188,6 +192,7 @@ class Doc:
                 cur, value = pfi_value(p)
                 self.needed[cur] += value
             self.rate = None
+            self.cross_fill = False
             self.raised = obj.invoice_date
             self.title = getattr(obj, "rig_well_name", "") or getattr(obj, "period", "") or ""
 
@@ -314,7 +319,7 @@ def compute(docs: list) -> dict:
         for d in group:
             own = sorted(own_by_doc.get(d.id, []), key=_se_order)
             own_inv = {s.id: invoiced(s, invs.get(s.se_number, [])) for s in own}
-            alloc = allocate(d.needed, [(s.id, own_inv[s.id]) for s in own], d.rate)
+            alloc = allocate(d.needed, [(s.id, own_inv[s.id]) for s in own], d.rate if d.cross_fill else None)
             received = _zero()
             for r in received_rows:
                 if getattr(r, field) == d.id:

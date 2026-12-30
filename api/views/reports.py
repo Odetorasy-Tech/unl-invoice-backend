@@ -373,3 +373,26 @@ def stuck_documents(request):
         a.updated_at = timezone.now()
         a.save(update_fields=["stuck_days", "updated_at"])
     return Response(stuck.build(int_param(request.query_params.get("clientId"))))
+
+
+# ---------------------------------------------------------------- SE excess, line by line
+
+
+@api_view(["GET"])
+def excess_report(request):
+    """?clientId=&from=&to= (SE date)&currency=USD|NGN&format=pdf|xlsx"""
+    from api.reports import excess_report as xr
+
+    p = request.query_params
+    start, end = _date(p.get("from"), "from"), _date(p.get("to"), "to")
+    cur = (p.get("currency") or "").upper() or None
+    data = xr.build(int_param(p.get("clientId")), start, end, cur)
+    name = "SE_excess_line_by_line" + (f"_{data['start']}_{data['end']}" if start or end else "")
+    fmt = p.get("format")
+    if fmt == "xlsx":
+        return _xlsx(xr.excel(data), f"{name}.xlsx")
+    if fmt == "pdf":
+        resp = HttpResponse(xr.pdf(data), content_type="application/pdf")
+        resp["Content-Disposition"] = f'{"attachment" if p.get("download") == "1" else "inline"}; filename="{name}.pdf"'
+        return resp
+    return Response(data)

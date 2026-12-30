@@ -187,6 +187,7 @@ urlpatterns = [
     path("reports/cash-forecast", reports.cash_forecast),
     path("reports/cash-actual", reports.cash_actual),
     path("reports/stuck", reports.stuck_documents),
+    path("reports/excess", reports.excess_report),
     path("reports/wccs-to-invoice", reports.wccs_to_invoice),
     path("reports/weekly", reports.weekly_report),
     path("reports/ageing", reports.ageing_report),

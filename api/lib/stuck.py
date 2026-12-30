@@ -63,7 +63,7 @@ def build(client_id=None, days: dict | None = None) -> dict:
             "kind": kind, "id": obj_id, "number": number, "clientId": getattr(client, "id", None),
             "clientName": getattr(client, "name", "") or "", "since": since.isoformat(), "days": age,
             "description": what, "amount": float(amount) if amount is not None else None, "currency": currency,
-            "link": LINKS[kind].format(obj_id if kind != "SE" else number), "action": action,
+            "link": LINKS[kind].format(obj_id), "action": action,
         })
 
     # WCCs with no SE
