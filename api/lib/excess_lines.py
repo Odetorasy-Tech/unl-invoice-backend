@@ -313,18 +313,24 @@ def breakdown(doc) -> dict:
     view = rc.compute([doc])[(doc.kind, doc.id)]
     cmp_ = compare(doc)
     logged = items_for(doc.kind, doc.id)
+    keys = invoiced_keys(cmp_)
+    for x in logged:
+        x["invoiced"] = is_invoiced(x, keys)  # False: logged on a line the SE never billed: not counted
+    logged = [x for x in logged if x["invoiced"]] + [x for x in logged if not x["invoiced"]]
     done = {(x["seId"], x["wccLineId"], x["component"].strip().lower(), x["reason"], x["currency"]) for x in logged}
     for s in cmp_["suggestions"]:
         s["logged"] = (s["seId"], s["wccLineId"], s["component"].strip().lower(), s["reason"], s["currency"]) in done
     logged_total = defaultdict(float)
     for x in logged:
-        logged_total[x["currency"]] += x["amount"]
+        if x["invoiced"]:
+            logged_total[x["currency"]] += x["amount"]
     suggested_total = defaultdict(float)
     for s in cmp_["suggestions"]:
         suggested_total[s["currency"]] += s["amount"]
     per_se_logged = defaultdict(lambda: defaultdict(float))
     for x in logged:
-        per_se_logged[x["seId"]][x["currency"]] += x["amount"]
+        if x["invoiced"]:
+            per_se_logged[x["seId"]][x["currency"]] += x["amount"]
     return {
         **cmp_, "logged": logged,
         "excess": view["excessGenerated"],
@@ -334,6 +340,26 @@ def breakdown(doc) -> dict:
                    "explained": {c: round(per_se_logged[s["id"]].get(c, 0.0), 2) for c in rc.CURRENCIES}}
                   for s in view["ses"]],
     }
+
+
+def invoiced_keys(cmp_) -> tuple[set, set]:
+    """What the SEs actually billed on their invoices: ({(se id, WCC line id, currency)}, {(se id, currency)}).
+    Only a line an SE billed on an invoice can carry that SE's excess."""
+    lines, ses = set(), set()
+    for r in cmp_["lines"]:
+        for b in r["billedBy"]:
+            lines.add((b["seId"], r["wccLineId"], r["currency"]))
+            ses.add((b["seId"], r["currency"]))
+    for b in cmp_["notOnDoc"]:
+        ses.add((b["seId"], b["currency"]))
+    return lines, ses
+
+
+def is_invoiced(x: dict, keys) -> bool:
+    lines, ses = keys
+    if x.get("wccLineId"):
+        return (x["seId"], x["wccLineId"], x["currency"]) in lines
+    return (x["seId"], x["currency"]) in ses
 
 
 def _check_se(doc, se_id) -> ServiceEntry:
@@ -347,6 +373,14 @@ def save_item(doc, body: dict, user=None, item: SeExcessItem | None = None) -> S
     se = _check_se(doc, body["seId"])
     if body.get("wccLineId") and doc.kind == "WCC" and not WccLineItem.objects.filter(id=body["wccLineId"], wcc_id=doc.id).exists():
         raise ApiError("That line is not on this WCC.", 400)
+    keys = invoiced_keys(compare(doc))
+    if not any(k[0] == se.id for k in keys[1]):
+        raise ApiError(f"SE {se.se_number} has no invoice yet. Only lines billed on an invoice can have an excess.", 400)
+    if not is_invoiced({"seId": se.id, "wccLineId": body.get("wccLineId"), "currency": body["currency"]}, keys):
+        if body.get("wccLineId"):
+            raise ApiError(f"SE {se.se_number} did not bill this {doc.kind} line in {body['currency']} on any invoice, "
+                           "so it can't have an excess on it.", 400)
+        raise ApiError(f"SE {se.se_number} has no {body['currency']} invoice, so it can't have a {body['currency']} excess.", 400)
     qty, rate = body.get("excessQty"), body.get("unitRate")
     amount = body.get("amount")
     if amount in (None, ""):

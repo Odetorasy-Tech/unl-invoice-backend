@@ -5,7 +5,8 @@ units, the same way as "Where the excess came from" on the Reconcile page:
     component, unit, units on the WCC, units billed, extra units x rate = excess, the SE and invoice.
 
 Each currency of a dual-currency SE is shown on its own. A line is "Logged" when someone recorded the
-reason (SeExcessItem), else "Suggested" (worked out by comparing the lines). Excess that no line
+reason (SeExcessItem), else "Suggested" (worked out by comparing the lines). Only lines the SE billed on
+an invoice can carry an excess: a logged reason on a line the SE never invoiced is left out. Excess that no line
 explains (the totals do not add up line by line) shows as "Not explained by a line".
 Filters: client, SE date range, currency.
 """
@@ -68,8 +69,8 @@ def build(client_id=None, start: date | None = None, end: date | None = None, cu
         logged_keys = set()
         by_se_cur = defaultdict(float)
         for x in b["logged"]:
-            if x["seId"] not in se_ex or x["currency"] not in curs:
-                continue
+            if x["seId"] not in se_ex or x["currency"] not in curs or not x.get("invoiced", True):
+                continue  # a line the SE never billed on an invoice can't carry an excess
             logged_keys.add((x["seId"], x["wccLineId"], x["component"].strip().lower(), x["reason"], x["currency"]))
             rows.append({**base, **_line(x), "status": "Logged"})
             by_se_cur[(x["seId"], x["currency"])] += x["amount"]
