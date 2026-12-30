@@ -18,6 +18,11 @@ Matching
 Per SE
   SEs use a line's allowance in SE order (the same order as the reconciliation). The SE whose
   quantity goes past what is left carries the extra.
+Covers (LineCover)
+  A person can say the excess on one line covers another line of the same document that was not
+  (fully) invoiced (an SE billed one line that stands for several WCC lines). Never automatic: a line
+  nobody covers is "not invoiced". The cover takes the excess off the line (latest SE first), so that
+  part counts towards the document instead of being excess.
 The log (SeExcessItem)
   Suggestions are not saved by themselves. A person logs them (or types their own), so the
   excess is explained on record: quantity, unit, unit rate and amount per line.
@@ -305,8 +310,9 @@ def compare(doc) -> dict:
             "currency": a["currency"], "allowedQty": _f(a["qty"]), "allowedRate": _f(a["rate"]),
             "allowedAmount": _f(a["amount"]), "billedQty": _f(billed_qty), "billedRate": _f(_m(billed_rate)),
             "billedAmount": _f(billed_amount), "extraQty": _f(extra_qty.quantize(QTY)), "difference": _f(_m(diff)),
-            "state": state, "billedBy": per_se,
+            "state": state, "billedBy": per_se, "coveredIn": 0.0, "coveredOut": 0.0, "coveredBy": [],
         })
+    covers = _apply_covers(doc, rows, suggestions)
     for b in unmatched:
         suggestions.append(_suggest(doc, None, b, "NOT_ON_DOC", b["qty"], b["rate"], b["amount"],
                                     note=f"billed on {b['invoiceNumber']}, no matching {doc.kind} line"))
@@ -318,6 +324,7 @@ def compare(doc) -> dict:
                       "rate": _f(b["rate"]), "amount": _f(b["amount"])} for b in unmatched],
         "suggestions": suggestions,
         "ses": [{"id": s.id, "seNumber": s.se_number} for s in ses],
+        "covers": covers,
         # every invoice line, which WCC / PFI line it is counted on, and whether a person chose that
         "invoiceLines": [{"lineRef": b.get("lineRef"), "seId": b["seId"], "seNumber": b["seNumber"],
                           "invoiceNumber": b["invoiceNumber"], "description": b["description"], "currency": b["currency"],
@@ -327,6 +334,110 @@ def compare(doc) -> dict:
         "docLines": [{"key": a["key"], "description": a["description"], "currency": a["currency"],
                       "rate": _f(a["rate"]), "qty": _f(a["qty"])} for a in allowed],
     }
+
+
+def _cover_rows(doc):
+    from api.models import LineCover
+
+    return list(LineCover.objects.filter(doc_kind=doc.kind, doc_id=doc.id, removed_at__isnull=True).order_by("id"))
+
+
+def _line_free(row, suggestions) -> Decimal:
+    """Excess still on a line (after earlier covers)."""
+    return sum((_d(x["amount"]) for x in suggestions if x.get("lineKey") == row["key"]), ZERO)
+
+
+def _line_gap(row) -> Decimal:
+    """What a line still needs: the WCC amount not billed on it and not yet covered."""
+    gap = _d(row["allowedAmount"]) - _d(row["billedAmount"]) - _d(row["coveredIn"])
+    return gap if gap > TOLERANCE else ZERO
+
+
+def _apply_covers(doc, rows, suggestions) -> list:
+    """Apply the covers people chose, in the order they were made. Each one is capped by the excess
+    still free on its line and by what the covered line still needs. Changes rows and suggestions."""
+    by_key = {r["key"]: r for r in rows}
+    out = []
+    for c in _cover_rows(doc):
+        frm, to = by_key.get(c.from_key), by_key.get(c.to_key)
+        applied, by_se, problem = ZERO, [], ""
+        if frm is None or to is None:
+            problem = f"One of the lines is no longer on the {doc.kind}."
+        else:
+            applied = max(min(_d(c.amount), _line_free(frm, suggestions), _line_gap(to)), ZERO)
+            applied = _m(applied)
+            left = applied
+            mine = [x for x in suggestions if x.get("lineKey") == c.from_key]
+            for x in reversed(mine):  # the latest SE went past the line last, so its excess goes first
+                if left <= 0:
+                    break
+                take = min(_d(x["amount"]), left)
+                left -= take
+                x["amount"] = _f(_m(_d(x["amount"]) - take))
+                if x.get("unitRate") and x.get("excessQty") is not None:
+                    x["excessQty"] = _f((_d(x["amount"]) / _d(x["unitRate"])).quantize(QTY))
+                x["note"] = (x.get("note") or "") + f"; {_q(take)} used to cover {to['description']}"
+                by_se.append({"seId": x["seId"], "seNumber": x["seNumber"], "amount": _f(_m(take))})
+            suggestions[:] = [x for x in suggestions if _d(x["amount"]) > TOLERANCE or x.get("lineKey") is None]
+            frm["coveredOut"] = _f(_d(frm["coveredOut"]) + applied)
+            to["coveredIn"] = _f(_d(to["coveredIn"]) + applied)
+            to["coveredBy"].append({"coverId": c.id, "fromKey": c.from_key, "fromDescription": frm["description"],
+                                    "amount": _f(applied), "bySe": by_se})
+            if _d(to["billedAmount"]) + _d(to["coveredIn"]) >= _d(to["allowedAmount"]) - TOLERANCE:
+                to["state"] = "COVERED" if to["state"] in ("SHORT", "NOT_BILLED") else to["state"]
+            if frm["state"] == "EXCESS" and _line_free(frm, suggestions) <= TOLERANCE:
+                frm["state"] = "USED"  # all its excess went to other lines
+            if applied < _d(c.amount) - TOLERANCE:
+                problem = f"Only {c.currency} {_q(applied)} of {_q(c.amount)} could be used: the line has less excess, or the other line needs less."
+        out.append({"id": c.id, "fromKey": c.from_key, "toKey": c.to_key,
+                    "fromDescription": frm["description"] if frm else "", "toDescription": to["description"] if to else "",
+                    "currency": c.currency, "amount": _f(c.amount), "applied": _f(applied), "bySe": by_se,
+                    "note": c.note, "problem": problem, "createdAt": c.created_at.isoformat()})
+    return out
+
+
+def add_cover(doc, from_key: str, to_key: str, amount, note: str = "", user=None):
+    """Excess on line from_key covers line to_key (same document, same currency)."""
+    from api.models import LineCover
+
+    if from_key == to_key:
+        raise ApiError("Pick two different lines.", 400)
+    cmp_ = compare(doc)
+    rows = {r["key"]: r for r in cmp_["lines"]}
+    frm, to = rows.get(from_key), rows.get(to_key)
+    if frm is None or to is None:
+        raise ApiError(f"That line is not on this {doc.kind}.", 400)
+    if frm["currency"] != to["currency"]:
+        raise ApiError(f"Both lines must be in the same currency ({frm['currency']} line picked first).", 400)
+    free, gap = _line_free(frm, cmp_["suggestions"]), _line_gap(to)
+    if free <= TOLERANCE:
+        raise ApiError(f'"{frm["description"]}" has no excess left to use.', 400)
+    if gap <= TOLERANCE:
+        raise ApiError(f'"{to["description"]}" is already fully invoiced or covered.', 400)
+    amount = _m(amount) if amount not in (None, "") else _m(min(free, gap))
+    if amount <= 0:
+        raise ApiError("The amount must be above zero.", 400)
+    most = _m(min(free, gap))
+    if amount > most + TOLERANCE:
+        raise ApiError(f"At most {frm['currency']} {most:,.2f} can be used here "
+                       f"(excess free on the line: {free:,.2f}; still needed on the other line: {gap:,.2f}).", 400)
+    c = LineCover.objects.create(doc_kind=doc.kind, doc_id=doc.id, from_key=from_key, to_key=to_key,
+                                 currency=frm["currency"], amount=amount, note=(note or "").strip(),
+                                 created_by_user_id=str(getattr(user, "id", "") or ""))
+    for x in [x for x in cmp_["suggestions"] if x.get("lineKey") == from_key][-1:]:
+        rc.log(x["seId"], "EXCESS_COVERS_LINE",
+               f"{frm['currency']} {amount:,.2f} of the excess on {frm['description']} covers {to['description']}", user)
+    return c
+
+
+def remove_cover(doc, cover_id: int, user=None):
+    from api.models import LineCover
+
+    c = LineCover.objects.filter(id=cover_id, doc_kind=doc.kind, doc_id=doc.id, removed_at__isnull=True).first()
+    if c is None:
+        raise ApiError("That cover was not found.", 404)
+    c.removed_at = timezone.now()
+    c.save(update_fields=["removed_at"])
 
 
 def line_excess(doc) -> dict | None:
@@ -379,7 +490,7 @@ def _suggest(doc, a, b, reason, qty, rate, amount, note=""):
     unit = (a or {}).get("unit") or b.get("unit") or ""
     return {
         "seId": b["seId"], "seNumber": b["seNumber"], "invoiceNumber": b["invoiceNumber"],
-        "docKind": doc.kind, "docId": doc.id, "wccLineId": (a or {}).get("wccLineId"),
+        "docKind": doc.kind, "docId": doc.id, "wccLineId": (a or {}).get("wccLineId"), "lineKey": (a or {}).get("key"),
         "component": (a or b)["description"], "reason": reason, "reasonLabel": REASONS[reason],
         "currency": b["currency"], "unit": unit,
         "allowedQty": _f(a["qty"]) if a else None, "billedQty": _f(b["qty"]),

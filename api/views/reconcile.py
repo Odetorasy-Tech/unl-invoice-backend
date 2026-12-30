@@ -277,3 +277,32 @@ def line_link(request, kind, doc_id):
     doc = rc.get_doc(_kind(kind), doc_id)
     excess_lines.set_line_link(doc, b["lineRef"], b["docLineKey"], user=request.user)
     return Response(excess_lines.breakdown(rc.get_doc(_kind(kind), doc_id)))
+
+
+class LineCoverBody(serializers.Serializer):
+    fromKey = serializers.CharField(max_length=40)
+    toKey = serializers.CharField(max_length=40)
+    # empty: as much as both lines allow
+    amount = serializers.DecimalField(max_digits=20, decimal_places=2, required=False, allow_null=True)
+    note = serializers.CharField(required=False, allow_blank=True, default="")
+
+
+@api_view(["POST"])
+def line_covers(request, kind, doc_id):
+    """The excess on one line covers another line of the same WCC / PFI. Returns the new breakdown."""
+    from api.lib import excess_lines
+
+    b = parse(LineCoverBody, request.data)
+    doc = rc.get_doc(_kind(kind), doc_id)
+    excess_lines.add_cover(doc, b["fromKey"], b["toKey"], b.get("amount"), b.get("note") or "", user=request.user)
+    return Response(excess_lines.breakdown(rc.get_doc(_kind(kind), doc_id)))
+
+
+@api_view(["DELETE"])
+def line_cover(request, kind, doc_id, cover_id):
+    """Takes a cover back: the excess returns to its line, the other line is not invoiced again."""
+    from api.lib import excess_lines
+
+    doc = rc.get_doc(_kind(kind), doc_id)
+    excess_lines.remove_cover(doc, cover_id, user=request.user)
+    return Response(excess_lines.breakdown(rc.get_doc(_kind(kind), doc_id)))

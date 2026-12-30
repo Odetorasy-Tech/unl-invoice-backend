@@ -1391,3 +1391,26 @@ class InvoiceLineLink(models.Model):
     class Meta:
         db_table = "invoice_line_links"
         constraints = [models.UniqueConstraint(fields=["doc_kind", "doc_id", "line_ref"], name="one_link_per_invoice_line")]
+
+
+class LineCover(models.Model):
+    """
+    A person's choice: the excess billed on one WCC / PFI line covers another line of the same
+    document that was not (fully) invoiced. Never made automatically: a line nobody covers stays
+    "not invoiced". Same currency only. The amount is capped by what is free on both lines.
+    """
+
+    id = models.AutoField(primary_key=True)
+    doc_kind = models.CharField(max_length=4)  # WCC | PFI
+    doc_id = models.IntegerField(db_index=True)
+    from_key = models.CharField(max_length=40)  # doc line key with the excess, e.g. W12:USD
+    to_key = models.CharField(max_length=40)  # doc line key it covers
+    currency = models.CharField(max_length=3)
+    amount = models.DecimalField(max_digits=20, decimal_places=2)
+    note = models.TextField(blank=True, default="")
+    created_by_user_id = models.TextField(blank=True, default="")
+    created_at = models.DateTimeField(default=timezone.now)
+    removed_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        db_table = "line_covers"
