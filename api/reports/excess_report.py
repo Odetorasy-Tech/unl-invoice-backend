@@ -1,10 +1,10 @@
 """
-Excess report. The main table, one per WCC (or pro forma), one row per line billed above the WCC:
+Excess report. The main table: ONE table for all WCCs, one row per line billed above the WCC:
 
-    S/N | service description | WCC value | SE (invoiced) value | difference USD | difference NGN |
-    difference USD in NGN (at the agreed rate) | combined NGN
+    S/N | service description | WCC value USD | WCC value NGN | SE value USD | SE value NGN |
+    difference USD | difference NGN | difference USD in NGN (at the agreed rate) | combined NGN
 
-WCC and SE values are in NGN (USD lines turned into NGN at the same rate) so every column totals.
+A line in both currencies (a dual-currency WCC and SE) is one row carrying both.
 Below the total: excess already used on other documents, and what is still available.
 Units (2 extra nights and so on) are for us only: they stay in the line-by-line rows ("rows") used on screen.
 
@@ -142,52 +142,61 @@ def build(client_id=None, start: date | None = None, end: date | None = None, cu
                        "notExplained": round(t["notExplained"], 2), "ses": len(t["ses"])}
                    for c, t in totals.items() if t["available"] > 1},
         "rows": rows, "documents": per_doc, "tables": tables,
-        "grand": {k: round(sum(t["total"][k] or 0 for t in tables), 2)
-                  for k in ("wccValue", "seValue", "diffUSD", "diffNGN", "diffUsdInNgn", "combinedNgn")}
+        "grand": {k: round(sum(t["total"][k] or 0 for t in tables), 2) for k in VALUE_KEYS}
                  | {"available": round(sum(t["available"]["combinedNgn"] or 0 for t in tables), 2)},
     }
 
 
+VALUE_KEYS = ("wccUSD", "wccNGN", "seUSD", "seNGN", "diffUSD", "diffNGN", "diffUsdInNgn", "combinedNgn")
+
+
 def _main_table(d, b, curs, used) -> dict:
-    """One row per line billed above the WCC: WCC value, SE value, the difference."""
+    """One row per WCC line billed above the WCC. A dual-currency line is ONE row with both currencies:
+    WCC value USD + NGN, SE value USD + NGN, the difference USD + NGN, USD in NGN, combined NGN."""
     rate = float(d.excess_rate) if getattr(d, "excess_rate", None) else None
+    groups: dict = {}  # one per WCC line (both currencies), in document order
 
-    def ngn(amount, cur):
-        if cur == "NGN":
-            return round(amount, 2)
-        return round(amount * rate, 2) if rate else None
+    def put(key, desc, cur, wcc, se, diff, moved=0.0):
+        g = groups.setdefault(key, {"description": desc, "wccUSD": 0.0, "wccNGN": 0.0, "seUSD": 0.0, "seNGN": 0.0,
+                                    "diffUSD": 0.0, "diffNGN": 0.0, "moved": {}})
+        g[f"wcc{cur}"] += wcc
+        g[f"se{cur}"] += se
+        g[f"diff{cur}"] += diff
+        if moved > 1:
+            g["moved"][cur] = moved
 
-    out = []
     for l in b["lines"]:
         if l["currency"] not in curs:
             continue
-        diff = round(l["billedAmount"] - l["allowedAmount"] - (l.get("coveredOut") or 0), 2)
-        if diff <= 1:
-            continue
         # part of the line's excess covers other lines (chosen on Reconcile): that part is not excess here
         moved = l.get("coveredOut") or 0
-        desc = l["description"]
-        if moved > 1:
-            sym = "$" if l["currency"] == "USD" else "₦"
-            desc += f" ({sym}{moved:,.2f} moved to other lines)"
-        out.append((desc, l["currency"], l["allowedAmount"], l["billedAmount"] - moved, diff))
+        diff = round(l["billedAmount"] - l["allowedAmount"] - moved, 2)
+        key = l.get("wccLineId") or l["key"].split(":")[0]
+        put(key, l["description"], l["currency"], l["allowedAmount"], l["billedAmount"] - moved, max(diff, 0.0), moved)
     for x in b["notOnDoc"]:  # billed, but not a line of the WCC
         if x["currency"] in curs and x["amount"] > 1:
-            out.append((f"{x['description']} (not on the {d.kind})", x["currency"], 0.0, x["amount"], round(x["amount"], 2)))
+            put(f"x:{x['description'].strip().lower()}", f"{x['description']} (not on the {d.kind})",
+                x["currency"], 0.0, x["amount"], x["amount"])
+
     rows = []
-    for i, (desc, cur, wcc, se, diff) in enumerate(out, start=1):
-        usd = diff if cur == "USD" else 0.0
-        ngn_ = diff if cur == "NGN" else 0.0
-        in_ngn = ngn(usd, "USD") if usd else 0.0
-        rows.append({"sn": i, "description": desc, "currency": cur, "wccValue": ngn(wcc, cur), "seValue": ngn(se, cur),
-                     "diffUSD": round(usd, 2), "diffNGN": round(ngn_, 2), "diffUsdInNgn": in_ngn,
+    for g in groups.values():
+        if g["diffUSD"] <= 1 and g["diffNGN"] <= 1:
+            continue  # only lines with a difference
+        desc = g["description"]
+        if g["moved"]:
+            desc += " (" + ", ".join(f"{'$' if c == 'USD' else '₦'}{m:,.2f}" for c, m in g["moved"].items()) + " moved to other lines)"
+        usd, ngn_ = round(g["diffUSD"], 2), round(g["diffNGN"], 2)
+        in_ngn = (round(usd * rate, 2) if rate else None) if usd else 0.0
+        rows.append({"sn": len(rows) + 1, "description": desc,
+                     **{k: round(g[k], 2) for k in ("wccUSD", "wccNGN", "seUSD", "seNGN")},
+                     "diffUSD": usd, "diffNGN": ngn_, "diffUsdInNgn": in_ngn,
                      "combinedNgn": None if in_ngn is None else round(ngn_ + in_ngn, 2)})
 
     def tot(key):
         vals = [r[key] for r in rows]
         return None if any(v is None for v in vals) else round(sum(vals), 2)
 
-    total = {k: tot(k) for k in ("wccValue", "seValue", "diffUSD", "diffNGN", "diffUsdInNgn", "combinedNgn")}
+    total = {k: tot(k) for k in VALUE_KEYS}
     used_usd, used_ngn = used.get("USD", 0.0) if "USD" in curs else 0.0, used.get("NGN", 0.0) if "NGN" in curs else 0.0
     used_in = (round(used_usd * rate, 2) if rate else None) if used_usd else 0.0
     used_row = {"diffUSD": used_usd, "diffNGN": used_ngn, "diffUsdInNgn": used_in,
@@ -226,11 +235,13 @@ def _period(data) -> str:
 
 
 MAIN_COLUMNS = [
-    ("sn", "S/N", 6), ("description", "Service description", 44), ("wccValue", "WCC value (NGN)", 18),
-    ("seValue", "SE value (NGN)", 18), ("diffUSD", "Difference USD", 16), ("diffNGN", "Difference NGN", 18),
+    ("sn", "S/N", 6), ("description", "Service description", 42),
+    ("wccUSD", "WCC value USD", 15), ("wccNGN", "WCC value NGN", 18),
+    ("seUSD", "SE value USD", 15), ("seNGN", "SE value NGN", 18),
+    ("diffUSD", "Difference USD", 15), ("diffNGN", "Difference NGN", 18),
     ("diffUsdInNgn", "Difference USD in NGN", 20), ("combinedNgn", "Combined NGN value", 20),
 ]
-MAIN_MONEY = ("wccValue", "seValue", "diffUSD", "diffNGN", "diffUsdInNgn", "combinedNgn")
+MAIN_MONEY = VALUE_KEYS
 
 
 def _heading(t) -> str:
@@ -250,7 +261,7 @@ def one_table(data) -> tuple[list, list]:
             rows.append({**r, "sn": n})
     g = data["grand"]
     keys = ("diffUSD", "diffNGN", "diffUsdInNgn", "combinedNgn")
-    totals = [{"description": "Total", **{k: g[k] for k in ("wccValue", "seValue", *keys)}}]
+    totals = [{"description": "Total", **{k: g[k] for k in VALUE_KEYS}}]
     used = {k: round(sum((t["used"][k] or 0) for t in data.get("tables") or []), 2) for k in keys}
     if any(abs(v) > 1 for v in used.values()):
         totals.append({"description": "Less: excess already used on other documents", **used})
@@ -288,20 +299,22 @@ def pdf(data) -> bytes:
         {"label": "Difference NGN", "value": kit.money(g["diffNGN"], "NGN"), "span": 4},
     ])
     cols = [
-        {"key": "sn", "label": "S/N", "span": 0.5, "align": "center"},
-        {"key": "description", "label": "Service description", "span": 2.9, "bold": True},
-        {"key": "wccValue", "label": "WCC value (NGN)", "span": 1.6, "align": "right", "money": True},
-        {"key": "seValue", "label": "SE value (NGN)", "span": 1.6, "align": "right", "money": True},
-        {"key": "diffUSD", "label": "Diff. USD", "span": 1.1, "align": "right", "money": True},
-        {"key": "diffNGN", "label": "Diff. NGN", "span": 1.3, "align": "right", "money": True},
-        {"key": "diffUsdInNgn", "label": "USD in NGN", "span": 1.5, "align": "right", "money": True},
-        {"key": "combinedNgn", "label": "Combined NGN", "span": 1.5, "align": "right", "money": True, "tone": "warn"},
+        {"key": "sn", "label": "S/N", "span": 0.45, "align": "center"},
+        {"key": "description", "label": "Service description", "span": 2.35, "bold": True},
+        {"key": "wccUSD", "label": "WCC USD", "span": 0.95, "align": "right", "money": True},
+        {"key": "wccNGN", "label": "WCC NGN", "span": 1.25, "align": "right", "money": True},
+        {"key": "seUSD", "label": "SE USD", "span": 0.95, "align": "right", "money": True},
+        {"key": "seNGN", "label": "SE NGN", "span": 1.25, "align": "right", "money": True},
+        {"key": "diffUSD", "label": "Diff. USD", "span": 0.95, "align": "right", "money": True},
+        {"key": "diffNGN", "label": "Diff. NGN", "span": 1.2, "align": "right", "money": True},
+        {"key": "diffUsdInNgn", "label": "USD in NGN", "span": 1.3, "align": "right", "money": True},
+        {"key": "combinedNgn", "label": "Combined NGN", "span": 1.35, "align": "right", "money": True, "tone": "warn"},
     ]
     rows, totals = one_table(data)
     rep.section("Excess by WCC line", "one table for all WCCs", bookmark=False)
     rep.table(cols, rows, totals)
-    rep.note("WCC and SE values are in NGN; USD lines are turned into NGN at the rate shown for each WCC. "
-             "Difference = what the SE's invoices billed on the line minus the WCC value of the line.")
+    rep.note("A line in both currencies is one row with its USD and NGN values. USD is turned into NGN at the rate "
+             "shown for each WCC. Difference = what the SE's invoices billed on the line minus the WCC value of the line.")
     return rep.output()
 
 

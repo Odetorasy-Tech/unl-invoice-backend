@@ -208,11 +208,15 @@ class Doc:
 
 
 def pfi_value(inv):
-    """(currency, value before VAT) of a PFI part: as raised, else as it is now."""
+    """(currency, value before VAT) of a PFI part: as raised, else as it is now. A split part is in the
+    pro forma's own currency ("payable in NGN" only says how it is paid), so the parts add up to the
+    whole pro forma in that currency."""
+    if inv.is_split:
+        value = inv.pfi_value if inv.pfi_value is not None else inv.split_amount
+        if value is not None:
+            return inv.currency, _q(value)
     if inv.pfi_value is not None:
-        return inv.pfi_currency or inv.split_currency or inv.currency, _q(inv.pfi_value)
-    if inv.is_split and inv.split_amount is not None:
-        return inv.split_currency or inv.currency, _q(inv.split_amount)
+        return inv.pfi_currency or inv.currency, _q(inv.pfi_value)
     return inv.currency, _q(Decimal(str(inv.total or 0)) - Decimal(str(inv.vat or 0)))
 
 

@@ -70,10 +70,13 @@ def ensure(number, *, client_id=None, wcc_id=None, po_number=None, pfi_id=None):
 
 
 def _due(inv):
-    """(currency, amount due) as on the invoice: a split part shows its own share."""
+    """
+    (currency, amount due) as on the invoice: a split part shows its own share. The share is in the
+    invoice's own currency: "40% payable in NGN" on a USD invoice is $4,000 paid in naira, not N4,000.
+    So an SE billed by a split invoice is billed in the invoice currency.
+    """
     if getattr(inv, "is_split", False) and inv.split_amount is not None:
-        cur = inv.split_currency or inv.currency
-        return cur, Decimal(str(inv.split_amount)) + Decimal(str(inv.vat or 0))
+        return inv.currency, Decimal(str(inv.split_amount)) + Decimal(str(inv.vat or 0))
     return inv.currency, Decimal(str(inv.total or 0))
 
 

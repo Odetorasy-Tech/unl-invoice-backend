@@ -467,6 +467,49 @@ def payments(request, invoice_id):
 class ConvertBody(serializers.Serializer):
     invoiceNumber = serializers.CharField()  # the real invoice number (split parts get consecutive endings)
     invoiceDate = serializers.CharField(required=False, allow_blank=True)
+    # optional: turn a pro forma that is NOT split into a split invoice (e.g. 60% payable in USD,
+    # 40% payable in NGN). The amounts stay in the pro forma's currency; each part gets its own bank.
+    splits = SplitBody(many=True, required=False)
+
+
+def _split_proforma(inv, splits, numbers):
+    """
+    Makes a pro forma that is not split into split parts, before it is converted. The pro forma itself
+    becomes the first part (so SEs issued against it stay linked); the other parts are new rows.
+    Each part keeps its share of the value as raised, so the parts still add up to the whole pro forma.
+    """
+    error = _validate_splits(splits)
+    if error:
+        raise ApiError(error, 400)
+    if len(splits) < 2:
+        raise ApiError("A split needs at least two parts. For one part, leave the split off.", 400)
+    raised = D(inv.pfi_value) if inv.pfi_value is not None else D(inv.sub_total_b)
+    batch, parts = str(uuid.uuid4()), []
+    left_amount, left_vat, left_raised = D(inv.sub_total_b), D(inv.vat), raised
+    for n, sp in enumerate(splits):
+        last = n == len(splits) - 1
+        factor = D(sp["percent"]) / HUNDRED
+        amount = left_amount if last else round2(D(inv.sub_total_b) * factor)
+        vat = left_vat if last else round2(D(inv.vat) * factor)
+        value = left_raised if last else round2(raised * factor)
+        left_amount, left_vat, left_raised = left_amount - amount, left_vat - vat, left_raised - value
+        part = inv
+        if n:
+            part = Invoice.all_objects.get(id=inv.id)  # a fresh copy of the pro forma for the next part
+            part.pk = part.id = None
+            part.created_at = timezone.now()  # keeps the SE number: every part bills the SE its share
+        part.invoice_number = numbers[n]  # each part has its own number (unique), the final one
+        part.is_split = True
+        part.split_percent = D(sp["percent"])
+        part.split_currency = sp["payableIn"]
+        part.split_batch_id = batch
+        part.split_amount = amount
+        part.vat = vat
+        part.pfi_currency, part.pfi_value = inv.currency, value
+        part._bank_choice = sp.get("bankAccountId")
+        part.save()
+        parts.append(part)
+    return parts
 
 
 @api_view(["POST"])
@@ -476,10 +519,14 @@ def convert_proforma(request, invoice_id):
     inv = Invoice.all_objects.filter(id=invoice_id, is_proforma=True).first()
     if not inv:
         raise ApiError("This pro forma was not found, or it is already an invoice.", 404)
+    splits = body.get("splits") or []
+    if splits and inv.is_split:
+        raise ApiError("This pro forma is already split. It converts with the split it has.", 400)
     group = [inv]
     if inv.is_split and inv.split_batch_id:
         group = list(Invoice.all_objects.filter(split_batch_id=inv.split_batch_id, is_proforma=True).order_by("invoice_number"))
-    numbers = [_split_invoice_number(body["invoiceNumber"].strip(), i, len(group)) for i in range(len(group))]
+    count = len(splits) if splits else len(group)
+    numbers = [_split_invoice_number(body["invoiceNumber"].strip(), i, count) for i in range(count)]
     taken = set(Invoice.all_objects.filter(invoice_number__in=numbers).values_list("invoice_number", flat=True))
     from api.models import LocationInvoice
 
@@ -487,9 +534,15 @@ def convert_proforma(request, invoice_id):
     if taken:
         raise ApiError(f"Invoice number {', '.join(sorted(taken))} is already used. Pick the next free number.", 400)
     with transaction.atomic():
+        if splits:
+            for sp in splits:  # check the banks first, so nothing is saved when one is missing
+                account = banks.resolve_bank(inv.client_id, sp["payableIn"], sp.get("bankAccountId"))
+                if account.currency != sp["payableIn"]:
+                    raise ApiError(f"Bank account currency ({account.currency}) does not match the split's payable currency ({sp['payableIn']})", 400)
+            group = _split_proforma(inv, splits, numbers)
         for i, number in zip(group, numbers, strict=True):
             currency = i.split_currency or i.currency
-            account = banks.resolve_bank(i.client_id, currency)
+            account = banks.resolve_bank(i.client_id, currency, getattr(i, "_bank_choice", None))
             i.invoice_number = number
             i.is_proforma = False
             if body.get("invoiceDate"):
@@ -503,13 +556,28 @@ def convert_proforma(request, invoice_id):
             if i.se_number:
                 # the SE was issued against this PFI (the first part if it is split)
                 se_lib.ensure(i.se_number, client_id=i.client_id, po_number=i.po_number, pfi_id=group[0].id)
+        if splits:
+            _copy_documents(group[0], group[1:])
+            _set_due_dates(group)
     return Response([serialize_invoice(i) for i in group])
+
+
+def _copy_documents(source, targets):
+    """Files attached to the pro forma go on every part of the split invoice, as on a new split invoice."""
+    from api.models import InvoiceDocument
+
+    docs = list(InvoiceDocument.objects.filter(invoice_id=source.id))
+    for t in targets:
+        for d in docs:
+            d.pk = d.id = None
+            d.invoice_id = t.id
+            d.save()
 
 
 def pfi_snapshot(i):
     """(currency, value before VAT) of a pro forma as it stands: what its SEs must cover."""
-    if i.is_split and i.split_amount is not None:
-        return i.split_currency or i.currency, round(Decimal(str(i.split_amount)), 2)
+    if i.is_split and i.split_amount is not None:  # a split share is in the invoice's own currency
+        return i.currency, round(Decimal(str(i.split_amount)), 2)
     return i.currency, round(Decimal(str(i.total or 0)) - Decimal(str(i.vat or 0)), 2)
 
 

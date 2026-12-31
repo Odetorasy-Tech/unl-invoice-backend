@@ -97,7 +97,8 @@ def doc_lines(doc) -> list[dict]:
                             "amount": _m(amount), "role": (li.line_role or "").lower()})
         return out
     lead = doc.obj
-    cur = lead.pfi_currency or lead.currency
+    # a split pro forma is priced in its own currency; the split only says how it is paid
+    cur = lead.currency if lead.is_split else (lead.pfi_currency or lead.currency)
     for i, li in enumerate([x or {} for x in (lead.line_items or [])]):
         qty, rate = _d(li.get("qty")), _d(li.get("rate"))
         out.append({"key": f"P{i}:{cur}", "wccLineId": None, "description": li.get("description") or "",
