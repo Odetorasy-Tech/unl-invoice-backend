@@ -287,7 +287,11 @@ def _write_sheet(ws, title, columns, rows, money_keys):
                 c.number_format = "dd mmm yyyy"
             c.alignment = Alignment(vertical="center", horizontal="right" if is_money else None,
                                     indent=0 if is_money else 1)
-            if total:
+            if r.get("_head"):  # a bold heading row inside the table
+                c.font = Font(name=FONT, bold=True, size=10, color=INK)
+                c.fill = _fill(WASH)
+                c.border = Border(top=Side(style="thick", color=INK) if r.get("_rule") else thin, bottom=thin)
+            elif total:
                 c.font = Font(name=FONT, bold=True, size=10, color=INK)
                 c.fill = _fill(WASH)
                 c.border = Border(top=ink_rule, bottom=thin)

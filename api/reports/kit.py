@@ -386,7 +386,7 @@ class Report:
                    tone? 'in'|'warn' (colour of the values), link? (row key holding a URL)}]
         Header repeats on every page; long text is cut to fit its columns.
         """
-        assert sum(c["span"] for c in columns) == 12, "table columns must take the 12 grid columns"
+        assert abs(sum(c["span"] for c in columns) - 12) < 1e-6, "table columns must take the 12 grid columns"
         head_h, row_h = 8.0, 7.2
         xs, col = [], 0
         for c in columns:
@@ -411,10 +411,22 @@ class Report:
             return "–" if v in (None, "") else str(v)
 
         def draw_row(r, i, total_row=False):
-            if zebra and i % 2 == 1 and not total_row:
+            # row options: _head (a bold heading row inside the table), _rule (a thick line above: a new group)
+            if r.get("_head"):
+                self.rect(MARGIN, self.y, self.W - 2 * MARGIN, row_h, fill=WASH)
+            elif zebra and i % 2 == 1 and not total_row:
                 self.rect(MARGIN, self.y, self.W - 2 * MARGIN, row_h, fill=ZEBRA)
+            if r.get("_rule"):
+                self.line(MARGIN, self.y, self.W - MARGIN, self.y, INK, 1.1)
+            if r.get("_head"):  # its text runs across the row from the second column, no dashes
+                hx = xs[1][0] if len(xs) > 1 else xs[0][0]
+                key = columns[1]["key"] if len(columns) > 1 else columns[0]["key"]
+                txt = self.fit(str(r.get(key) or ""), self.W - MARGIN - hx, "body", "Inter-Bold")
+                self.text(hx, self.y + 4.9, txt, "body", "Inter-Bold", INK)
+                self.y += row_h
+                return
             for c, (x, w) in zip(columns, xs):
-                font = "Inter-Bold" if total_row else "Inter-SemiBold" if c.get("bold") else "Inter"
+                font = "Inter-Bold" if (total_row or r.get("_head")) else "Inter-SemiBold" if c.get("bold") else "Inter"
                 raw = cell_text(c, r, total_row)
                 pt = self.shrink(raw, w - 0.5, "body", font, 6.5 if (c.get("money") or c.get("align") == "right") else 8)
                 # numbers are never cut: at the smallest size they may run a little into the gutter
