@@ -131,6 +131,7 @@ def client_flags(client):
         "poLabel": p["poLabel"],
         "rigLabel": p["rigLabel"],
         "seBeside": bool(p["showSeBesidePo"]),
+        "seLabel": p.get("seFieldLabel") or "Service Entry",
         "showPeriod": bool(p["showPeriod"]),
     }
 
@@ -345,8 +346,9 @@ def invoice_pdf(invoice, client, users=(), signature_bytes=None) -> bytes:
     right_x, ry = _meta_top(doc, invoice, top)
 
     if invoice.get("invoiceType") in ("PO", "NON_PO"):
+        # one SE row: the invoice has a service entry or it does not (label from the client's settings)
         if invoice.get("seNumber"):
-            _labelled(doc, "Service Entry", invoice.get("seNumber"), right_x, ry)
+            _labelled(doc, flags["seLabel"], invoice.get("seNumber"), right_x, ry)
             ry += 5
         is_po = invoice.get("invoiceType") == "PO"
         value = invoice.get("poNumber") if is_po else invoice.get("nonPoRefNo")
@@ -354,9 +356,7 @@ def invoice_pdf(invoice, client, users=(), signature_bytes=None) -> bytes:
     ry += 5
 
     if invoice.get("seNumber") or invoice.get("rigWellName"):
-        if flags["seBeside"] and invoice.get("invoiceType") == "PO":
-            _labelled(doc, "SE:", invoice.get("seNumber"), right_x, ry)
-        elif not flags["seBeside"] and not flags["wellInBillTo"] and flags["rigLabel"]:
+        if not flags["seBeside"] and not flags["wellInBillTo"] and flags["rigLabel"]:
             _labelled(doc, flags["rigLabel"], invoice.get("rigWellName"), right_x, ry)
 
     y = max(y + (15 if flags["wellInBillTo"] else 10), ry + 8)
@@ -499,16 +499,14 @@ def location_invoice_pdf(invoice, client, users=(), signature_bytes=None) -> byt
     y = _bill_to(doc, client, y, invoice.get("contractNo"), invoice.get("locationName"), flags)
     right_x, ry = _meta_top(doc, invoice, top)
 
-    if se_number:
-        _labelled(doc, "Service Entry", se_number, right_x, ry)
+    if se_number:  # one SE row (see invoice_pdf)
+        _labelled(doc, flags["seLabel"], se_number, right_x, ry)
         ry += 5
     _labelled(doc, _ref_label(flags, is_po), po_number if is_po else (invoice.get("nonPoRefNo") or "NON PO"), right_x, ry)
     ry += 5
 
     if se_number or invoice.get("locationName"):
-        if flags["seBeside"] and is_po:
-            _labelled(doc, "SE:", se_number, right_x, ry)
-        elif not flags["seBeside"] and not flags["wellInBillTo"] and flags["rigLabel"]:
+        if not flags["seBeside"] and not flags["wellInBillTo"] and flags["rigLabel"]:
             # location invoices name the location; a client's own label (e.g. "Vessel:") wins
             label = "Location Name:" if flags["rigLabel"] == "Rig/Well Name:" else flags["rigLabel"]
             _labelled(doc, label, invoice.get("locationName"), right_x, ry)
